@@ -1,0 +1,2353 @@
+// Bangumi 目录批量一键整理（状态/标签/评分） v1.0.0
+// 超合金组件版：在 bgm.tv/dev/app 新建组件（选「组件」类型，无需勾选跨域），将本文件全部内容粘贴到脚本框并启用。
+// 作用页面：目录页 /index/* 与收藏列表页 /(anime|book|music|game|real)/list/*
+
+
+(function () {
+  'use strict';
+
+  // 防止油猴与超合金重复加载
+  if (window.__BGM_BATCH_ORGANIZER_LOADED__) return;
+  window.__BGM_BATCH_ORGANIZER_LOADED__ = true;
+
+  /* ========================= 常量与映射 ========================= */
+
+  const NS = 'bgm-bo';
+  const STORE_KEY = 'bgmBatchOrganizer.settings.v1';
+
+  // Bangumi 收藏状态：1=想 2=已完成 3=进行中 4=搁置 5=抛弃
+  const STATUS = {
+    wish: 1,
+    collect: 2,
+    do: 3,
+    on_hold: 4,
+    dropped: 5,
+  };
+
+  // 条目类型（subject type id -> 短键、中文名、动词）
+  // 1=书籍 2=动画 3=音乐 4=游戏 6=三次元
+  const SUBJECT_TYPES = {
+    1: { key: 'book', name: '书籍', verb: '读' },
+    2: { key: 'anime', name: '动画', verb: '看' },
+    3: { key: 'music', name: '音乐', verb: '听' },
+    4: { key: 'game', name: '游戏', verb: '玩' },
+    6: { key: 'real', name: '三次元', verb: '看' },
+  };
+
+  const PATH_TYPE_MAP = {
+    book: 'book', anime: 'anime', music: 'music', game: 'game', real: 'real',
+  };
+
+  // 根据条目类型与状态 ID 给出中文状态文案
+  function statusLabel(statusId, typeId, verbPref) {
+    const id = Number(statusId);
+    if (id === 4) return '搁置';
+    if (id === 5) return '抛弃';
+    let verb = '看';
+    const t = SUBJECT_TYPES[typeId];
+    if (verbPref && verbPref !== 'auto') {
+      verb = verbPref; // 用户指定统一动词
+    } else if (t) {
+      verb = t.verb;
+    }
+    if (id === 1) return '想' + verb;
+    if (id === 2) return verb + '过';
+    if (id === 3) return '在' + verb;
+    return '';
+  }
+
+  function typeBadgeText(typeId) {
+    return SUBJECT_TYPES[typeId] ? SUBJECT_TYPES[typeId].name : '条目';
+  }
+
+  /* ========================= 工具函数 ========================= */
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function escapeHtml(str) {
+    return String(str == null ? '' : str).replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    })[c]);
+  }
+
+  // 解析用户输入的标签：支持空格、中英文逗号、顿号、分号、换行分隔
+  // Bangumi 标签内不能含空格，且标签不区分大小写（去重按小写比较，保留首次拼写）
+  function parseTagInput(str) {
+    if (!str) return [];
+    const parts = String(str).split(/[\s,，、;；]+/).map((s) => s.trim()).filter(Boolean);
+    const seen = new Set();
+    const out = [];
+    for (const t of parts) {
+      const low = t.toLowerCase();
+      if (!seen.has(low)) {
+        seen.add(low);
+        out.push(t);
+      }
+    }
+    return out;
+  }
+
+  function parseOldTags(str) {
+    return parseTagInput(str);
+  }
+
+  // 合并标签模式：append=追加保留原有 / overwrite=覆盖 / remove=移除指定
+  function mergeTags(oldTagStr, mode, inputStr) {
+    const oldArr = parseOldTags(oldTagStr);
+    const inArr = parseTagInput(inputStr);
+    if (mode === 'overwrite') return inArr.join(' ');
+    if (mode === 'remove') {
+      const rmSet = new Set(inArr.map((t) => t.toLowerCase()));
+      return oldArr.filter((t) => !rmSet.has(t.toLowerCase())).join(' ');
+    }
+    // 默认 append
+    const existSet = new Set(oldArr.map((t) => t.toLowerCase()));
+    const merged = oldArr.slice();
+    for (const t of inArr) {
+      const low = t.toLowerCase();
+      if (!existSet.has(low)) {
+        existSet.add(low);
+        merged.push(t);
+      }
+    }
+    return merged.join(' ');
+  }
+
+  function getFormhash() {
+    const input = document.querySelector('input[name="formhash"]');
+    if (input && input.value) return input.value;
+    const logout = document.querySelector('a.logout, a[href*="/logout/"]');
+    if (logout) {
+      const m = logout.getAttribute('href').match(/\/logout\/([A-Za-z0-9]+)/);
+      if (m) return m[1];
+    }
+    return '';
+  }
+
+  function isLoggedIn() {
+    return !!(document.querySelector('a.logout, a[href*="/logout/"]') ||
+      document.querySelector('#dock a[href*="/user/"], #badgeUserPanel a[href*="/user/"]'));
+  }
+
+  function getCurrentUsername() {
+    const a = document.querySelector('#badgeUserPanel a[href*="/user/"], #headerNeue2 .idBadgerNeue a.avatar, #dock a[href*="/user/"]');
+    if (!a) return '';
+    const m = (a.getAttribute('href') || '').match(/\/user\/([^/?#]+)/);
+    return m ? decodeURIComponent(m[1]) : '';
+  }
+
+  /* ========================= 设置持久化 ========================= */
+
+  const DEFAULT_SETTINGS = {
+    intervalMs: 600,
+    verbPref: 'auto',        // auto | 看 | 玩 | 读 | 听（按钮与提示的显示文案偏好）
+    checkboxesEnabled: true, // 是否在页面条目上显示勾选框
+    progressComplete: false, // 标为看/玩过等时是否补完章节进度
+    lastTagsText: '',        // 记忆上次输入过的标签文本，方便复用
+    lastDefaultStatusForTag: '1', // 仅改标签且遇到未收藏条目时的默认收藏状态
+  };
+
+  function loadSettings() {
+    try {
+      const raw = localStorage.getItem(STORE_KEY);
+      if (!raw) return { ...DEFAULT_SETTINGS };
+      const obj = JSON.parse(raw);
+      return { ...DEFAULT_SETTINGS, ...(obj && typeof obj === 'object' ? obj : {}) };
+    } catch (_) {
+      return { ...DEFAULT_SETTINGS };
+    }
+  }
+
+  function saveSettings() {
+    try {
+      localStorage.setItem(STORE_KEY, JSON.stringify(settings));
+    } catch (_) { /* 隐私模式或配额满时静默忽略 */ }
+  }
+
+  const settings = loadSettings();
+
+  /* ========================= 页面识别与条目提取 ========================= */
+
+  function isIndexPage() {
+    return /^\/index\/\d+/.test(location.pathname) || /^\/list\/\d+\/?$/.test(location.pathname);
+  }
+
+  function isCollectionListPage() {
+    return /^\/(anime|book|game|music|real)\/list\/[^/]+/.test(location.pathname);
+  }
+
+  function isSupportedListPage() {
+    return isIndexPage() || isCollectionListPage();
+  }
+
+  // 获取当前页面默认条目类型（收藏列表页路径可推断；混合目录则为 null）
+  function getPageDefaultTypeId() {
+    const m = location.pathname.match(/^\/(anime|book|game|music|real)\//);
+    if (m) {
+      const k = PATH_TYPE_MAP[m[1]];
+      const found = Object.keys(SUBJECT_TYPES).find((id) => SUBJECT_TYPES[id].key === k);
+      if (found) return Number(found);
+    }
+    // 目录页可根据 #indexCatBox 的当前选中分类（cat=1/2/3/4/6）辅助判断
+    const catParam = new URLSearchParams(location.search).get('cat');
+    if (catParam && SUBJECT_TYPES[Number(catParam)]) return Number(catParam);
+    return null;
+  }
+
+  function getItemElements(root) {
+    const scope = root || document;
+    let list = scope.querySelector('#browserItemList');
+    let candidates = [];
+    if (list) {
+      candidates = Array.from(list.querySelectorAll(':scope > li, :scope > div.item, :scope > .item'));
+      if (!candidates.length) candidates = Array.from(list.children);
+    }
+    if (!candidates.length) {
+      candidates = Array.from(scope.querySelectorAll('#columnSubjectBrowserA li.item[id^="item_"], ul.browserList > li.item, ul.browserCrtList > li'));
+    }
+    return candidates;
+  }
+
+  // 从单个条目 DOM 中提取信息（只收录 /subject/{id} 条目，排除角色/人物/章节/话题）
+  function extractItem(el, pageDefaultTypeId) {
+    if (!el || el.nodeType !== 1) return null;
+
+    // 找标题链接：优先 h3 内的 a.l，其次 a.l，再次 h3 a
+    const titleLink =
+      el.querySelector('h3 a.l[href]') ||
+      el.querySelector('h3 a[href*="/subject/"]') ||
+      el.querySelector('a.l[href]') ||
+      el.querySelector('h3 a[href]');
+
+    if (!titleLink) return null;
+    const href = titleLink.getAttribute('href') || '';
+    const subMatch = href.match(/\/subject\/(\d+)/);
+    if (!subMatch) {
+      // 标题不是条目（可能是 /ep/ 章节、/character/ 角色、/person/ 人物、/blog/ 日志、话题）
+      // 若是目录的网格/精简模式，标题可能使用无斜杠形式，再做一次严格兜底：
+      return null;
+    }
+    const subjectId = subMatch[1];
+
+    let title = (titleLink.textContent || '').trim() || ('条目 #' + subjectId);
+
+    // 判断条目类型：subject_type_X 图标最准确（1=书 2=动画 3=音乐 4=游戏 6=三次元）
+    let typeId = null;
+    const typeIcon = el.querySelector('.ico_subject_type, [class*="subject_type_"]');
+    if (typeIcon) {
+      const tm = (typeIcon.className || '').match(/subject_type_(\d+)/);
+      if (tm && SUBJECT_TYPES[Number(tm[1])]) typeId = Number(tm[1]);
+    }
+    if (!typeId) {
+      // 尝试找指向 /anime/xxx 等分类链接
+      const catLink = el.querySelector('a[href^="/anime/"], a[href^="/book/"], a[href^="/music/"], a[href^="/game/"], a[href^="/real/"]');
+      if (catLink) {
+        const cm = catLink.getAttribute('href').match(/^\/(anime|book|music|game|real)\//);
+        if (cm && PATH_TYPE_MAP[cm[1]]) {
+          const key = PATH_TYPE_MAP[cm[1]];
+          typeId = Number(Object.keys(SUBJECT_TYPES).find((id) => SUBJECT_TYPES[id].key === key));
+        }
+      }
+    }
+    if (!typeId) typeId = pageDefaultTypeId || null;
+
+    return {
+      id: subjectId,
+      title,
+      href: '/subject/' + subjectId,
+      typeId,
+      el,
+      relatedId: el.getAttribute('attr-index-related') || '',
+    };
+  }
+
+  function collectPageItems() {
+    const pageType = getPageDefaultTypeId();
+    const els = getItemElements();
+    const map = new Map();
+    for (const el of els) {
+      if (el.closest('#' + NS + '-panel-root')) continue;
+      const item = extractItem(el, pageType);
+      if (item && !map.has(item.id)) {
+        // 顺带读取页面可见的当前收藏提示（仅作面板参考）
+        item.pageStatusText = readPageStatusText(el);
+        map.set(item.id, item);
+      }
+    }
+    return Array.from(map.values());
+  }
+
+  function readPageStatusText(el) {
+    const valid = /(想看|想读|想听|想玩|看过|读过|听过|玩过|在看|在读|在听|在玩|搁置|抛弃)/;
+    const tips = el.querySelectorAll('.collectInfo .tip, .collectControl .tip, .tip_i');
+    for (const t of tips) {
+      const s = (t.textContent || '').trim().split('|')[0].trim();
+      if (s.length <= 8 && valid.test(s) && !/收藏/.test(s)) return s;
+    }
+    return '';
+  }
+
+  function isElementVisible(el) {
+    if (!el || !el.isConnected) return false;
+    if (el.hidden) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden') return false;
+    // 祖先 display:none 检测（避免 offsetParent 对 fixed 误判，这里条目都是普通流元素）
+    let p = el.parentElement;
+    while (p && p !== document.body) {
+      if (p.hidden) return false;
+      if (window.getComputedStyle(p).display === 'none') return false;
+      p = p.parentElement;
+    }
+    return true;
+  }
+
+  /* ========================= 全局运行状态 ========================= */
+
+  // 勾选状态的唯一数据源：Map<subjectId, itemSnapshot>
+  const selectedMap = new Map();
+  // 页面上全部已识别的条目快照（按 id）
+  let pageItemsMap = new Map();
+  // Shift 连选锚点（DOM 顺序索引）
+  let lastClickedDomIndex = -1;
+
+  // 批量执行状态
+  const runner = {
+    running: false,
+    paused: false,
+    stopRequested: false,
+    abortController: null,
+    total: 0,
+    done: 0,
+    success: 0,
+    failed: 0,
+    skipped: 0,
+    currentTitle: '',
+    lastParams: null,
+    statusMap: new Map(), // id -> { state: 'pending'|'ok'|'fail'|'skip', text: string }
+  };
+
+  /* ========================= 样式 ========================= */
+
+  function injectStyles() {
+    if (document.getElementById(NS + '-styles')) return;
+    const style = document.createElement('style');
+    style.id = NS + '-styles';
+    style.textContent = `
+      .${NS}-entry-btn {
+        display: inline-flex !important;
+        align-items: center;
+        gap: 4px;
+        margin-left: 8px !important;
+        cursor: pointer !important;
+        white-space: nowrap;
+        vertical-align: middle;
+        font-weight: 600;
+        border-color: #e06388 !important;
+        color: #c93d6b !important;
+        background: #fff5f8 !important;
+      }
+      .${NS}-entry-btn:hover {
+        background: #e06388 !important;
+        color: #fff !important;
+        text-decoration: none !important;
+      }
+      html[data-theme="dark"] .${NS}-entry-btn {
+        background: #3a2530 !important;
+        color: #ff9ebb !important;
+        border-color: #7a4458 !important;
+      }
+      html[data-theme="dark"] .${NS}-entry-btn:hover {
+        background: #e06388 !important;
+        color: #fff !important;
+      }
+      .${NS}-count-pill {
+        display: inline-block;
+        min-width: 18px;
+        padding: 0 5px;
+        border-radius: 9px;
+        background: #e06388;
+        color: #fff !important;
+        font-size: 11px;
+        line-height: 16px;
+        text-align: center;
+      }
+      .${NS}-li-cat-item a.${NS}-entry-btn {
+        display: inline-block !important;
+        margin-left: 0 !important;
+      }
+
+      /* 页面条目上的勾选框与批量点击提示 */
+      .${NS}-check-label {
+        display: inline-flex !important;
+        align-items: center;
+        justify-content: center;
+        margin-right: 6px;
+        vertical-align: middle;
+        cursor: pointer;
+        user-select: none;
+        position: relative;
+        z-index: 3;
+      }
+      .${NS}-check-label input[type="checkbox"].${NS}-check {
+        width: 15px !important;
+        height: 15px !important;
+        margin: 0 !important;
+        cursor: pointer !important;
+        accent-color: #e06388;
+      }
+      li.${NS}-selected-item > .inner,
+      div.${NS}-selected-item > .inner {
+        background-color: rgba(224, 99, 136, 0.07);
+        border-radius: 4px;
+      }
+      li.${NS}-selected-item, div.${NS}-selected-item {
+        box-shadow: inset 3px 0 0 #e06388;
+        border-radius: 4px;
+      }
+      body.${NS}-click-mode li[id^="item_"]:hover > .inner,
+      body.${NS}-click-mode .bgm-bo-clickable-hover {
+        outline: 1px dashed rgba(224, 99, 136, 0.7);
+        outline-offset: -2px;
+        cursor: pointer;
+      }
+      .${NS}-result-badge {
+        display: inline-block;
+        font-size: 11px;
+        padding: 0 5px;
+        border-radius: 3px;
+        margin-left: 6px;
+        vertical-align: middle;
+        font-weight: normal;
+      }
+      .${NS}-result-badge.ok { background: #e6f7e9; color: #1b7a34; }
+      .${NS}-result-badge.fail { background: #fde8e8; color: #c62828; }
+      .${NS}-result-badge.run { background: #fff4d6; color: #8a5a00; }
+      html[data-theme="dark"] .${NS}-result-badge.ok { background: #1d3a25; color: #7ee2a0; }
+      html[data-theme="dark"] .${NS}-result-badge.fail { background: #3d2020; color: #ff8a8a; }
+      html[data-theme="dark"] .${NS}-result-badge.run { background: #3d3318; color: #ffd166; }
+
+      /* 工具小条（贴在列表上方） */
+      .${NS}-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        padding: 7px 10px;
+        margin: 8px 0 10px 0;
+        border: 1px solid rgba(224, 99, 136, 0.35);
+        background: rgba(224, 99, 136, 0.05);
+        border-radius: 6px;
+        font-size: 12px;
+        line-height: 22px;
+        clear: both;
+      }
+      html[data-theme="dark"] .${NS}-toolbar {
+        background: rgba(224, 99, 136, 0.1);
+        border-color: rgba(224, 99, 136, 0.45);
+        color: #ddd;
+      }
+      .${NS}-toolbar button, .${NS}-toolbar select, .${NS}-toolbar input[type="text"] {
+        font-size: 12px;
+        padding: 2px 8px;
+        border-radius: 4px;
+        border: 1px solid #d0d0d0;
+        background: #fff;
+        color: #333;
+        cursor: pointer;
+        line-height: 20px;
+      }
+      html[data-theme="dark"] .${NS}-toolbar button,
+      html[data-theme="dark"] .${NS}-toolbar select,
+      html[data-theme="dark"] .${NS}-toolbar input[type="text"] {
+        background: #2c2d2f;
+        color: #eee;
+        border-color: #555;
+      }
+      .${NS}-toolbar button:hover { border-color: #e06388; color: #e06388; }
+      .${NS}-toolbar .${NS}-primary-tool {
+        background: #e06388 !important;
+        color: #fff !important;
+        border-color: #e06388 !important;
+        font-weight: bold;
+      }
+
+      /* 面板与悬浮窗 */
+      #${NS}-panel-root, #${NS}-mini-bubble, #${NS}-toast-box {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+        font-size: 13px;
+        color: #2b2b2b;
+      }
+      #${NS}-shade {
+        position: fixed;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.38);
+        z-index: 99990;
+      }
+      .${NS}-modal {
+        position: fixed;
+        top: 48px;
+        left: 50%;
+        transform: translateX(-50%);
+        width: 780px;
+        max-width: calc(100vw - 24px);
+        max-height: calc(100vh - 72px);
+        background: #ffffff;
+        border-radius: 10px;
+        box-shadow: 0 12px 42px rgba(0, 0, 0, 0.28);
+        z-index: 99991;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        border: 1px solid rgba(0, 0, 0, 0.08);
+      }
+      .${NS}-modal.${NS}-dragging { user-select: none; }
+      .${NS}-m-header {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 11px 16px;
+        background: linear-gradient(90deg, #e06388, #ef8b7d);
+        color: #fff;
+        cursor: move;
+        user-select: none;
+        flex-shrink: 0;
+      }
+      .${NS}-m-header h3 { margin: 0; font-size: 15px; color: #fff; flex: 1; font-weight: 600; }
+      .${NS}-m-header button {
+        border: none; background: rgba(255,255,255,0.2); color: #fff;
+        width: 26px; height: 26px; border-radius: 5px; cursor: pointer; font-size: 14px; line-height: 1;
+      }
+      .${NS}-m-header button:hover { background: rgba(255,255,255,0.35); }
+      .${NS}-m-body {
+        padding: 12px 16px;
+        overflow-y: auto;
+        flex: 1;
+      }
+      .${NS}-sec {
+        border: 1px solid #ececec;
+        border-radius: 8px;
+        padding: 10px 12px;
+        margin-bottom: 10px;
+        background: #fcfcfd;
+      }
+      .${NS}-sec-title {
+        font-weight: 600;
+        font-size: 13px;
+        margin-bottom: 8px;
+        color: #c93d6b;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .${NS}-sec-title small { font-weight: normal; color: #888; font-size: 11px; }
+      .${NS}-status-grid {
+        display: grid;
+        grid-template-columns: repeat(5, 1fr);
+        gap: 8px;
+      }
+      .${NS}-st-btn {
+        border: 1px solid #e06388;
+        background: #fff;
+        color: #c93d6b;
+        border-radius: 6px;
+        padding: 9px 4px;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: all .15s;
+        text-align: center;
+      }
+      .${NS}-st-btn small { display: block; font-size: 10px; font-weight: normal; color: #999; margin-top: 2px; }
+      .${NS}-st-btn:hover { background: #e06388; color: #fff; }
+      .${NS}-st-btn:hover small { color: #ffe4ec; }
+      .${NS}-st-btn.s-wish { border-color: #5b9bd5; color: #2b6cb0; }
+      .${NS}-st-btn.s-wish:hover { background: #5b9bd5; color: #fff; }
+      .${NS}-st-btn.s-do { border-color: #43a86c; color: #267347; }
+      .${NS}-st-btn.s-do:hover { background: #43a86c; color: #fff; }
+      .${NS}-st-btn.s-hold { border-color: #d99b26; color: #9a6a0a; }
+      .${NS}-st-btn.s-hold:hover { background: #d99b26; color: #fff; }
+      .${NS}-st-btn.s-drop { border-color: #999; color: #666; }
+      .${NS}-st-btn.s-drop:hover { background: #888; color: #fff; }
+
+      .${NS}-form-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 7px;
+      }
+      .${NS}-form-row:last-child { margin-bottom: 0; }
+      .${NS}-form-row > label.${NS}-lbl { width: 68px; flex-shrink: 0; color: #555; font-weight: 500; }
+      .${NS}-form-row select, .${NS}-form-row input[type="text"], .${NS}-form-row input[type="number"], .${NS}-form-row input[type="search"] {
+        padding: 5px 8px;
+        border: 1px solid #d6d6d6;
+        border-radius: 5px;
+        background: #fff;
+        color: #222;
+        font-size: 12px;
+        box-sizing: border-box;
+      }
+      .${NS}-grow { flex: 1; min-width: 120px; }
+      .${NS}-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+      .${NS}-chip {
+        font-size: 11px;
+        padding: 1px 8px;
+        border-radius: 10px;
+        background: #f1f2f4;
+        color: #555;
+        border: 1px solid #e2e3e5;
+        cursor: pointer;
+        user-select: none;
+      }
+      .${NS}-chip:hover, .${NS}-chip.on { background: #ffe3ec; color: #c93d6b; border-color: #e06388; }
+
+      .${NS}-sel-box {
+        max-height: 165px;
+        overflow-y: auto;
+        border: 1px solid #e6e6e6;
+        border-radius: 6px;
+        background: #fff;
+      }
+      .${NS}-sel-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 5px 8px;
+        border-bottom: 1px solid #f2f2f2;
+        font-size: 12px;
+      }
+      .${NS}-sel-row:last-child { border-bottom: none; }
+      .${NS}-sel-row a { color: #2563a8; text-decoration: none; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .${NS}-sel-row a:hover { text-decoration: underline; }
+      .${NS}-type-tag {
+        flex-shrink: 0;
+        font-size: 10px;
+        padding: 0 5px;
+        border-radius: 3px;
+        background: #eef3fa;
+        color: #4a6fa5;
+      }
+      .${NS}-row-st { flex-shrink: 0; font-size: 11px; min-width: 60px; text-align: right; }
+      .${NS}-row-st.ok { color: #1b7a34; }
+      .${NS}-row-st.fail { color: #c62828; }
+      .${NS}-row-st.run { color: #b07800; }
+
+      .${NS}-btn {
+        padding: 6px 13px;
+        border-radius: 6px;
+        border: 1px solid #ccc;
+        background: #fff;
+        color: #333;
+        font-size: 12px;
+        cursor: pointer;
+        font-weight: 500;
+      }
+      .${NS}-btn:hover { border-color: #e06388; color: #c93d6b; }
+      .${NS}-btn.${NS}-main { background: #e06388; border-color: #e06388; color: #fff; font-size: 13px; padding: 7px 18px; }
+      .${NS}-btn.${NS}-main:hover { background: #cf4f76; color: #fff; }
+      .${NS}-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+      .${NS}-btn-danger { color: #c62828 !important; border-color: #e5a3a3 !important; }
+
+      .${NS}-prog-wrap {
+        height: 10px; background: #eee; border-radius: 5px; overflow: hidden; margin: 8px 0 6px 0;
+      }
+      .${NS}-prog-bar {
+        height: 100%; width: 0%; background: linear-gradient(90deg, #e06388, #6cc28a); transition: width .2s;
+      }
+      .${NS}-log-box {
+        height: 130px; overflow-y: auto; background: #1e1e24; color: #d6d6dc;
+        border-radius: 6px; padding: 6px 10px; font-family: Consolas, Menlo, monospace; font-size: 11px; line-height: 1.55;
+        margin-top: 6px;
+      }
+      .${NS}-log-box div { white-space: pre-wrap; word-break: break-all; }
+      .${NS}-log-box .l-ok { color: #8be29f; }
+      .${NS}-log-box .l-err { color: #ff8f8f; }
+      .${NS}-log-box .l-info { color: #8cc8ff; }
+      .${NS}-log-box .l-warn { color: #ffd479; }
+
+      html[data-theme="dark"] .${NS}-modal { background: #232427; color: #e2e2e5; border-color: #444; }
+      html[data-theme="dark"] .${NS}-sec { background: #2a2b2f; border-color: #3d3e42; }
+      html[data-theme="dark"] .${NS}-form-row > label.${NS}-lbl { color: #ccc; }
+      html[data-theme="dark"] .${NS}-form-row select,
+      html[data-theme="dark"] .${NS}-form-row input[type="text"],
+      html[data-theme="dark"] .${NS}-form-row input[type="number"],
+      html[data-theme="dark"] .${NS}-form-row input[type="search"] { background: #1d1e21; color: #eee; border-color: #555; }
+      html[data-theme="dark"] .${NS}-btn { background: #35363b; color: #eee; border-color: #555; }
+      html[data-theme="dark"] .${NS}-btn.${NS}-main { background: #e06388; color: #fff; border-color: #e06388; }
+      html[data-theme="dark"] .${NS}-st-btn { background: #2a2b2f; }
+      html[data-theme="dark"] .${NS}-sel-box { background: #1e1f22; border-color: #3d3e42; }
+      html[data-theme="dark"] .${NS}-sel-row { border-color: #2d2e33; }
+      html[data-theme="dark"] .${NS}-sel-row a { color: #8ab4f8; }
+      html[data-theme="dark"] .${NS}-type-tag { background: #30384a; color: #a9c3f5; }
+      html[data-theme="dark"] .${NS}-chip { background: #38393e; color: #ccc; border-color: #4c4d52; }
+      html[data-theme="dark"] .${NS}-prog-wrap { background: #3a3b40; }
+
+      #${NS}-mini-bubble {
+        position: fixed; right: 18px; bottom: 80px; z-index: 99989;
+        background: #e06388; color: #fff; padding: 8px 14px; border-radius: 20px;
+        box-shadow: 0 4px 14px rgba(0,0,0,0.25); cursor: pointer; font-size: 12px; font-weight: 600;
+        display: none;
+      }
+      #${NS}-toast-box {
+        position: fixed; top: 18px; left: 50%; transform: translateX(-50%);
+        z-index: 100010; display: flex; flex-direction: column; align-items: center; gap: 6px; pointer-events: none;
+      }
+      .${NS}-toast {
+        background: rgba(40,40,48,0.94); color: #fff; padding: 8px 16px; border-radius: 6px;
+        font-size: 13px; box-shadow: 0 4px 14px rgba(0,0,0,0.2); max-width: 82vw;
+      }
+      .${NS}-muted { color: #888; font-size: 11px; }
+      .${NS}-inline-sep { margin: 0 4px; color: #ccc; }
+    `;
+    document.head.appendChild(style);
+  }
+
+  /* ========================= Toast ========================= */
+
+  function toast(msg, duration = 2600) {
+    let box = document.getElementById(NS + '-toast-box');
+    if (!box) {
+      box = document.createElement('div');
+      box.id = NS + '-toast-box';
+      document.body.appendChild(box);
+    }
+    const el = document.createElement('div');
+    el.className = NS + '-toast';
+    el.textContent = msg;
+    box.appendChild(el);
+    setTimeout(() => {
+      el.style.transition = 'opacity .3s';
+      el.style.opacity = '0';
+      setTimeout(() => el.remove(), 320);
+    }, duration);
+  }
+
+  /* ========================= 入口按钮放置（核心：目录收藏按钮旁边） ========================= */
+
+  function createEntryButton() {
+    const btn = document.createElement('a');
+    btn.className = 'chiiBtn ' + NS + '-entry-btn';
+    btn.href = 'javascript:;';
+    btn.id = NS + '-entry';
+    btn.title = '批量勾选目录/收藏列表中的番剧、游戏、书籍、音乐，一键修改看过/玩过/在看/在玩状态、添加标签、评分等';
+    btn.innerHTML = '⚡ 批量一键整理 <span class="' + NS + '-count-pill" title="当前已勾选条目数">0</span>';
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openPanel();
+    });
+    return btn;
+  }
+
+  function isExcludedAncestor(el) {
+    return !!el.closest(
+      '#headerNeue2, #navNeue2, #dock, #search-bar-toggle, #columnSubjectBrowserB, ' +
+      '#browserItemList, .SidePanel, #' + NS + '-panel-root, .' + NS + '-toolbar, #' + NS + '-toolbar'
+    );
+  }
+
+  // 在目录页头部查找「收藏目录」按钮
+  function findCatalogCollectButton() {
+    if (!isIndexPage()) return null;
+    const nodes = document.querySelectorAll('a, button, input[type="button"], input[type="submit"]');
+    let looseMatch = null;
+
+    for (const el of nodes) {
+      if (isExcludedAncestor(el)) continue;
+      const rawText = (el.textContent || el.value || '').trim();
+      const compact = rawText.replace(/\s+/g, '');
+      const href = el.getAttribute('href') || '';
+      const cls = el.className || '';
+
+      // 排除「收藏的目录」「我的目录」等导航入口
+      if (/收藏的目录|我的目录|全部目录|创建目录|添加目录/.test(compact)) continue;
+
+      // 1) 文字精确匹配收藏目录 / 已收藏 / 取消收藏
+      if (/^(收藏目录|收藏本目录|已收藏目录|已收藏|取消收藏目录|取消收藏)$/.test(compact)) {
+        return el;
+      }
+      // 2) href 指向目录收藏/取消收藏动作
+      if (/\/index\/\d+\/collect/.test(href) || /\/collect\/\d+/.test(href) && /index/.test(href)) {
+        return el;
+      }
+      // 3) class 包含 idx_clt（取消收藏目录类前缀，排除 del 链接已在上方匹配）
+      if (/(^|\s)idx_clt/.test(cls)) {
+        return el;
+      }
+      // 4) 在标题下方 flex-center-v 工具区内、href 含 collect 的链接
+      if (href.toLowerCase().includes('collect') && el.closest('.flex-center-v, .flex-auto')) {
+        looseMatch = el;
+      }
+    }
+    return looseMatch;
+  }
+
+  function placeEntryButton() {
+    if (!isSupportedListPage()) return;
+    let btn = document.getElementById(NS + '-entry');
+    if (!btn) btn = createEntryButton();
+
+    if (isIndexPage()) {
+      const collectBtn = findCatalogCollectButton();
+      if (collectBtn && collectBtn.isConnected) {
+        // 紧贴「收藏目录」按钮正后方
+        if (btn.previousElementSibling !== collectBtn && btn !== collectBtn) {
+          // 若按钮本身是 <li><a> 结构，保持父级结构不破坏布局
+          collectBtn.insertAdjacentElement('afterend', btn);
+        }
+        btn.classList.remove(NS + '-li-cat-item');
+        return;
+      }
+
+      // 二级兜底：标题下方「xx 人收藏」所在的 flex-center-v 右侧容器（收藏目录按钮的标准父容器）
+      const flexRows = document.querySelectorAll('#wrapperNeue .flex-center-v');
+      for (const row of flexRows) {
+        if (isExcludedAncestor(row)) continue;
+        if (row.querySelector('.tip') && /人收藏/.test(row.textContent || '')) {
+          const flexAuto = row.querySelector('.flex-auto') || row;
+          if (btn.parentElement !== flexAuto) {
+            flexAuto.appendChild(btn);
+          }
+          return;
+        }
+      }
+
+      // 三级兜底：#indexCatBox 类型标签栏末尾
+      const catUl = document.querySelector('#indexCatBox ul.cat');
+      if (catUl) {
+        if (btn.closest('li.' + NS + '-li-holder')) {
+          return;
+        }
+        const li = document.createElement('li');
+        li.className = NS + '-li-holder';
+        li.style.listStyle = 'none';
+        btn.style.marginLeft = '6px';
+        li.appendChild(btn);
+        catUl.appendChild(li);
+        return;
+      }
+    }
+
+    // 收藏列表页或通用兜底：放在 #browserTools 内最前面
+    const browserTools = document.getElementById('browserTools');
+    if (browserTools) {
+      if (btn.parentElement !== browserTools) {
+        btn.style.marginLeft = '0';
+        btn.style.marginRight = '8px';
+        browserTools.insertBefore(btn, browserTools.firstChild);
+      }
+    } else {
+      // 极端兜底：悬浮固定按钮
+      if (btn.parentElement !== document.body) {
+        document.body.appendChild(btn);
+        btn.style.position = 'fixed';
+        btn.style.right = '20px';
+        btn.style.bottom = '130px';
+        btn.style.zIndex = '99980';
+        btn.style.margin = '0';
+      }
+    }
+  }
+
+  function updateEntryBadge() {
+    const pill = document.querySelector('#' + NS + '-entry .' + NS + '-count-pill');
+    if (pill) pill.textContent = String(selectedMap.size);
+    const tbCount = document.getElementById(NS + '-tb-count');
+    if (tbCount) tbCount.textContent = String(selectedMap.size);
+    const tbPageCount = document.getElementById(NS + '-tb-page-count');
+    if (tbPageCount) tbPageCount.textContent = String(pageItemsMap.size);
+  }
+
+  /* ========================= 工具条（列表上方批量选择栏） ========================= */
+
+  function placeToolbar() {
+    if (!isSupportedListPage()) return;
+    let tb = document.getElementById(NS + '-toolbar');
+    if (!tb) {
+      tb = document.createElement('div');
+      tb.id = NS + '-toolbar';
+      tb.className = NS + '-toolbar';
+      tb.innerHTML = `
+        <label style="display:inline-flex;align-items:center;gap:3px;cursor:pointer;margin:0;" title="开启后在每个条目标题旁显示勾选框">
+          <input type="checkbox" id="${NS}-tb-cb-enabled"> 显示勾选框
+        </label>
+        <label style="display:inline-flex;align-items:center;gap:3px;cursor:pointer;margin:0;" title="开启后直接点击条目卡片空白区域即可勾选/取消（点链接文字仍会跳转；任何时候按住 Alt+点击条目任意位置都只勾选不跳转）">
+          <input type="checkbox" id="${NS}-tb-click-mode"> 点卡片勾选
+        </label>
+        <button type="button" id="${NS}-tb-sel-vis">全选本屏</button>
+        <button type="button" id="${NS}-tb-sel-all">全选全部</button>
+        <button type="button" id="${NS}-tb-inv">反选</button>
+        <button type="button" id="${NS}-tb-clear">清空</button>
+        <select id="${NS}-tb-type-filter" title="按类型筛选后快速勾选（混合目录很方便）">
+          <option value="">按类型勾选…</option>
+          <option value="2">仅选动画</option>
+          <option value="4">仅选游戏</option>
+          <option value="1">仅选书籍</option>
+          <option value="3">仅选音乐</option>
+          <option value="6">仅选三次元</option>
+        </select>
+        <input type="search" id="${NS}-tb-kw" placeholder="标题关键词…" style="width:110px;">
+        <button type="button" id="${NS}-tb-kw-add" title="追加勾选标题包含关键词的条目">加选匹配</button>
+        <button type="button" id="${NS}-tb-kw-only" title="只勾选标题包含关键词的条目（清除其他勾选）">仅选匹配</button>
+        <span style="flex:1"></span>
+        <span>已选 <b id="${NS}-tb-count" style="color:#e06388;">0</b> / 本页 <b id="${NS}-tb-page-count">0</b></span>
+        <button type="button" class="${NS}-primary-tool" id="${NS}-tb-open">⚡ 一键整理已选项</button>
+      `;
+      bindToolbarEvents(tb);
+    }
+
+    // 插入位置：优先放在 #browserTools 下方（紧跟视图切换栏下方，非常醒目），否则放在 #browserItemList 上方
+    const browserTools = document.getElementById('browserTools');
+    if (browserTools && browserTools.parentNode) {
+      if (tb.previousElementSibling !== browserTools) {
+        browserTools.insertAdjacentElement('afterend', tb);
+      }
+    } else {
+      const firstList = document.getElementById('browserItemList');
+      if (firstList && firstList.parentNode && tb.previousElementSibling !== firstList) {
+        firstList.insertAdjacentElement('beforebegin', tb);
+      }
+    }
+
+    document.getElementById(NS + '-tb-cb-enabled').checked = !!settings.checkboxesEnabled;
+    syncClickModeClass();
+    updateEntryBadge();
+  }
+
+  function bindToolbarEvents(tb) {
+    const $ = (id) => tb.querySelector('#' + id);
+
+    $(NS + '-tb-cb-enabled').addEventListener('change', (e) => {
+      settings.checkboxesEnabled = e.target.checked;
+      saveSettings();
+      ensureItemCheckboxes(true);
+    });
+
+    $(NS + '-tb-click-mode').addEventListener('change', () => {
+      settings.clickCardMode = $(NS + '-tb-click-mode').checked;
+      saveSettings();
+      syncClickModeClass();
+    });
+    // 恢复记忆的点卡片勾选开关
+    if (settings.clickCardMode) {
+      $(NS + '-tb-click-mode').checked = true;
+    }
+
+    $(NS + '-tb-sel-vis').addEventListener('click', () => {
+      for (const item of collectPageItems()) {
+        if (isElementVisible(item.el)) selectedMap.set(item.id, item);
+      }
+      syncAllSelectionUI();
+    });
+
+    $(NS + '-tb-sel-all').addEventListener('click', () => {
+      for (const item of collectPageItems()) {
+        selectedMap.set(item.id, item);
+      }
+      syncAllSelectionUI();
+    });
+
+    $(NS + '-tb-inv').addEventListener('click', () => {
+      for (const item of collectPageItems()) {
+        if (selectedMap.has(item.id)) selectedMap.delete(item.id);
+        else selectedMap.set(item.id, item);
+      }
+      syncAllSelectionUI();
+    });
+
+    $(NS + '-tb-clear').addEventListener('click', () => {
+      selectedMap.clear();
+      syncAllSelectionUI();
+    });
+
+    $(NS + '-tb-type-filter').addEventListener('change', (e) => {
+      const typeId = Number(e.target.value);
+      if (!typeId) return;
+      for (const item of collectPageItems()) {
+        if (item.typeId === typeId) selectedMap.set(item.id, item);
+      }
+      e.target.value = '';
+      syncAllSelectionUI();
+      toast(`已加选该类型条目（当前共选中 ${selectedMap.size} 项）`);
+    });
+
+    const getKwMatches = () => {
+      const kw = $(NS + '-tb-kw').value.trim().toLowerCase();
+      if (!kw) return [];
+      return collectPageItems().filter((it) => it.title.toLowerCase().includes(kw));
+    };
+    $(NS + '-tb-kw-add').addEventListener('click', () => {
+      const matched = getKwMatches();
+      for (const it of matched) selectedMap.set(it.id, it);
+      syncAllSelectionUI();
+      toast(`关键词加选 ${matched.length} 项，当前共选中 ${selectedMap.size} 项`);
+    });
+    $(NS + '-tb-kw-only').addEventListener('click', () => {
+      const matched = getKwMatches();
+      selectedMap.clear();
+      for (const it of matched) selectedMap.set(it.id, it);
+      syncAllSelectionUI();
+      toast(`仅选中匹配关键词的 ${matched.length} 项`);
+    });
+    $(NS + '-tb-kw').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        $(NS + '-tb-kw-add').click();
+      }
+    });
+
+    $(NS + '-tb-open').addEventListener('click', () => openPanel());
+  }
+
+  function syncClickModeClass() {
+    document.body.classList.toggle(NS + '-click-mode', !!(settings.clickCardMode && settings.checkboxesEnabled));
+  }
+
+  /* ========================= 页面条目勾选框注入与同步 ========================= */
+
+  function ensureItemCheckboxes(force) {
+    const pageType = getPageDefaultTypeId();
+    const items = collectPageItems();
+    pageItemsMap = new Map(items.map((i) => [i.id, i]));
+
+    // 清理已从页面消失的条目 DOM 引用（不自动删除勾选记录，方便跨页累积勾选后统一处理）
+    for (const [id, snap] of selectedMap.entries()) {
+      if (!snap.el || !snap.el.isConnected) {
+        // 尝试在最新 items 中找回
+        const cur = pageItemsMap.get(id);
+        if (cur) selectedMap.set(id, cur);
+      } else {
+        // 更新为最新的 DOM 引用和标题
+        const cur = pageItemsMap.get(id);
+        if (cur) selectedMap.set(id, { ...cur, title: cur.title || snap.title });
+      }
+    }
+
+    const container = document.getElementById('browserItemList') || document.getElementById('columnSubjectBrowserA');
+    const list = items;
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i];
+      let label = it.el.querySelector(':scope .' + NS + '-check-label');
+      if (!label) {
+        if (!settings.checkboxesEnabled && !force) continue;
+        label = document.createElement('label');
+        label.className = NS + '-check-label';
+        label.title = '勾选后可批量整理（Shift+点击连选；Alt+点击条目任意处也可勾选）';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.className = NS + '-check';
+        cb.setAttribute('data-subject-id', it.id);
+        label.appendChild(cb);
+
+        // 阻止冒泡触发条目卡片点击或链接跳转
+        label.addEventListener('click', (e) => e.stopPropagation());
+        cb.addEventListener('click', (e) => {
+          e.stopPropagation();
+          handleCheckToggle(it.id, i, cb.checked, e.shiftKey);
+        });
+
+        // 插入位置：优先放标题 h3 开头（最醒目且不遮封面），网格/精简兜底放 .inner 或 el 首部
+        const h3 = it.el.querySelector('h3');
+        if (h3) {
+          h3.insertBefore(label, h3.firstChild);
+        } else {
+          const inner = it.el.querySelector('.inner') || it.el;
+          inner.insertBefore(label, inner.firstChild);
+          label.style.marginBottom = '2px';
+        }
+        label.style.display = settings.checkboxesEnabled ? '' : 'none';
+      } else {
+        label.style.display = settings.checkboxesEnabled ? '' : 'none';
+      }
+
+      const cb = label.querySelector('input');
+      const checked = selectedMap.has(it.id);
+      if (cb.checked !== checked) cb.checked = checked;
+      it.el.classList.toggle(NS + '-selected-item', checked);
+    }
+
+    syncEntryBadgeSafe();
+  }
+
+  function syncEntryBadgeSafe() {
+    updateEntryBadge();
+  }
+
+  function handleCheckToggle(subjectId, domIndex, checked, isShift) {
+    const items = collectPageItems();
+    if (isShift && lastClickedDomIndex >= 0 && domIndex >= 0 && lastClickedDomIndex !== domIndex) {
+      const a = Math.min(lastClickedDomIndex, domIndex);
+      const b = Math.max(lastClickedDomIndex, domIndex);
+      for (let k = a; k <= b; k++) {
+        const it = items[k];
+        if (!it || !isElementVisible(it.el)) continue;
+        if (checked) selectedMap.set(it.id, it);
+        else selectedMap.delete(it.id);
+      }
+    } else {
+      const it = items.find((x) => x.id === subjectId) || pageItemsMap.get(subjectId);
+      if (it) {
+        if (checked) selectedMap.set(it.id, it);
+        else selectedMap.delete(it.id);
+      }
+    }
+    if (domIndex >= 0) lastClickedDomIndex = domIndex;
+    syncAllSelectionUI();
+  }
+
+  function syncAllSelectionUI() {
+    // 同步页面复选框和选中样式（不重建 DOM，性能高）
+    for (const it of collectPageItems()) {
+      const cb = it.el.querySelector(':scope .' + NS + '-check');
+      const checked = selectedMap.has(it.id);
+      if (cb && cb.checked !== checked) cb.checked = checked;
+      it.el.classList.toggle(NS + '-selected-item', checked);
+    }
+    updateEntryBadge();
+    if (panelState.open) renderSelectedList();
+  }
+
+  // 支持 Alt+点击条目任意位置勾选 或 开启「点卡片勾选」后点击非链接区域勾选
+  function installPageClickDelegation() {
+    if (document.body.dataset[NS + 'ClickBound']) return;
+    document.body.dataset[NS + 'ClickBound'] = '1';
+
+    document.addEventListener('click', (e) => {
+      if (!settings.checkboxesEnabled) return;
+      if (e.target.closest('#' + NS + '-panel-root, #' + NS + '-toolbar, .' + NS + '-toolbar, #dock')) return;
+      const label = e.target.closest('.' + NS + '-check-label');
+      if (label) return; // 勾选框自身已处理
+
+      const itemEl = e.target.closest('li[id^="item_"], #browserItemList > .item, #columnSubjectBrowserA .item');
+      if (!itemEl) return;
+      // 排除非本列表区域的卡片（如右栏推荐）
+      if (itemEl.closest('#columnSubjectBrowserB, .SidePanel, #headerNeue2')) return;
+
+      const isAlt = e.altKey;
+      const isCardMode = settings.clickCardMode;
+      if (!isAlt && !isCardMode) return;
+
+      // 卡片模式下：点击链接或按钮不拦截（仍正常跳转），除非按住 Alt
+      if (isCardMode && !isAlt) {
+        if (e.target.closest('a, button, input, select, textarea, .thickbox')) return;
+      }
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      const items = collectPageItems();
+      const domIndex = items.findIndex((it) => it.el === itemEl);
+      let sid = domIndex >= 0 ? items[domIndex].id : '';
+      if (!sid) {
+        const m = itemEl.id.match(/^item_(\d+)$/);
+        if (m) sid = m[1];
+      }
+      if (!sid) return;
+
+      const nextChecked = !selectedMap.has(sid);
+      handleCheckToggle(sid, domIndex, nextChecked, e.shiftKey);
+    }, true);
+  }
+
+  /* ========================= 收藏读写接口（网页表单安全模式） ========================= */
+
+  // 带超时与退避的 fetch
+  async function fetchWithRetry(url, options, cfg) {
+    const maxRetries = (cfg && cfg.retries != null) ? cfg.retries : 3;
+    let attempt = 0;
+    let lastErr = null;
+    let extraDelay = 0;
+
+    while (attempt <= maxRetries) {
+      if (runner.stopRequested) {
+        const e = new Error('已手动停止');
+        e.abortedByUser = true;
+        throw e;
+      }
+      const ctrl = new AbortController();
+      runner.abortController = ctrl;
+      const timeoutMs = (cfg && cfg.timeoutMs) || 25000;
+      const timer = setTimeout(() => {
+        try { ctrl.abort(); } catch (_) {}
+      }, timeoutMs);
+
+      try {
+        const resp = await fetch(url, {
+          credentials: 'same-origin',
+          cache: 'no-store',
+          signal: ctrl.signal,
+          ...options,
+        });
+        clearTimeout(timer);
+        runner.abortController = null;
+
+        if (resp.status === 429 || resp.status >= 500) {
+          // 限流或服务器错误：指数退避后重试
+          lastErr = new Error('HTTP ' + resp.status + (resp.status === 429 ? '（触发限流，自动减速）' : '（服务器繁忙）'));
+          if (resp.status === 429) extraDelay += 4000;
+          attempt++;
+          if (attempt > maxRetries) throw lastErr;
+          await sleep(1800 * attempt + extraDelay);
+          continue;
+        }
+        if (!resp.ok) {
+          throw new Error('HTTP ' + resp.status);
+        }
+        return resp;
+      } catch (err) {
+        clearTimeout(timer);
+        runner.abortController = null;
+        if (err && (err.abortedByUser || runner.stopRequested)) {
+          const e = new Error('已手动停止');
+          e.abortedByUser = true;
+          throw e;
+        }
+        lastErr = err.name === 'AbortError' ? new Error('请求超时（' + Math.round(timeoutMs / 1000) + '秒）') : err;
+        attempt++;
+        if (attempt > maxRetries) throw lastErr;
+        await sleep(1500 * attempt);
+      }
+    }
+    throw lastErr || new Error('请求失败');
+  }
+
+  // 根据用户参数计算某条目最终要提交的表单参数
+  // 返回 { params, changesText, skipReason }
+  function buildFormPayload(subjectId, info, item, cfg) {
+    const willChangeStatus = cfg.statusId != null; // 用户选择了目标状态（一键状态）
+    const tagMode = cfg.ignoreParams ? 'none' : cfg.tagMode;
+    const hasTagOp = tagMode && tagMode !== 'none' && (tagMode === 'overwrite' || String(cfg.tagsText || '').trim() !== '');
+    const hasRatingOp = !cfg.ignoreParams && cfg.rating !== 'keep' && cfg.rating !== '' && cfg.rating != null;
+    const hasCommentOp = !cfg.ignoreParams && cfg.commentMode && cfg.commentMode !== 'keep';
+    const hasPrivacyOp = !cfg.ignoreParams && cfg.privacyMode && cfg.privacyMode !== 'keep';
+
+    if (!willChangeStatus && !hasTagOp && !hasRatingOp && !hasCommentOp && !hasPrivacyOp) {
+      return { skipReason: '未选择要修改的内容' };
+    }
+
+    const origInterestNum = Number(info.origInterest);
+    const wasCollected = /^[1-5]$/.test(info.origInterest);
+
+    if (cfg.skipUncollected && !wasCollected) {
+      return { skipReason: '按设置跳过未收藏条目' };
+    }
+
+    // 组装完整表单字段（保留原表单的所有隐藏字段及原 tags/rating/comment/privacy）
+    const params = new URLSearchParams();
+    for (const [k, v] of info.rawEntries || []) {
+      if (typeof v === 'string' && !params.has(k)) params.set(k, v);
+    }
+
+    // 确保基本字段存在（防止缺失字段被服务端置空）
+    params.set('comment', info.origComment);
+    params.set('tags', info.origTags);
+    params.set('rating', info.origRating && info.origRating !== '0' ? info.origRating : '0');
+    if (info.origPrivacy) params.set('privacy', info.privacyValue);
+    else params.delete('privacy');
+
+    const changes = [];
+
+    // 状态处理
+    let finalInterest = wasCollected ? origInterestNum : 0;
+    if (willChangeStatus) {
+      finalInterest = Number(cfg.statusId);
+      params.set('interest', String(finalInterest));
+      if (!wasCollected || origInterestNum !== finalInterest) {
+        changes.push('状态→' + statusLabel(finalInterest, item.typeId, cfg.verbPref));
+      } else {
+        changes.push('状态保持' + statusLabel(finalInterest, item.typeId, cfg.verbPref));
+      }
+    } else {
+      // 未指定状态，但有标签/评分等写操作时，未收藏条目需要一个初始状态才能保存
+      if (!wasCollected) {
+        finalInterest = Number(cfg.defaultStatusForTag || '1');
+        params.set('interest', String(finalInterest));
+        changes.push('收藏为' + statusLabel(finalInterest, item.typeId, cfg.verbPref));
+      } else {
+        params.set('interest', String(finalInterest));
+      }
+    }
+
+    // 标签处理
+    if (hasTagOp) {
+      const newTags = mergeTags(info.origTags, tagMode, cfg.tagsText);
+      const cleanNew = parseTagInput(newTags).join(' ');
+      const cleanOld = parseOldTags(info.origTags).join(' ');
+      if (cleanNew !== cleanOld || tagMode === 'overwrite') {
+        params.set('tags', cleanNew);
+        const modeTxt = tagMode === 'overwrite' ? '覆盖标签' : tagMode === 'remove' ? '移除标签' : '追加标签';
+        changes.push(`${modeTxt}「${tagMode === 'remove' ? parseTagInput(cfg.tagsText).join(' ') : parseTagInput(cleanNew).join(' ')}」`.slice(0, 120));
+      } else {
+        changes.push('标签无变化');
+      }
+    }
+
+    // 评分处理
+    if (hasRatingOp) {
+      params.set('rating', String(cfg.rating));
+      changes.push(Number(cfg.rating) === 0 ? '清除评分' : '评分→' + cfg.rating + '分');
+    }
+
+    // 短评处理
+    if (hasCommentOp) {
+      const newComment = cfg.commentMode === 'clear' ? '' : String(cfg.commentText || '');
+      params.set('comment', newComment);
+      changes.push(cfg.commentMode === 'clear' ? '清空短评' : '修改短评');
+    }
+
+    // 隐私处理
+    if (hasPrivacyOp) {
+      if (cfg.privacyMode === 'private') {
+        params.set('privacy', info.privacyValue || '1');
+        changes.push('设为仅自己可见');
+      } else {
+        params.delete('privacy');
+        changes.push('设为公开');
+      }
+    }
+
+    params.set('update', '保存');
+    params.set('referer', 'ajax');
+
+    return { params, changesText: changes.join('；') || '无实质变更', skipReason: '' };
+  }
+
+  // 执行单条条目：读表单 -> 计算参数 -> POST 保存 -> （可选）补完进度
+  async function processOneItem(item, cfg) {
+    const id = item.id;
+    // 1. GET /update/{id} 读取当前真实收藏数据
+    const formInfo = await loadInterestFormWithEntries(id);
+
+    // 2. 计算参数
+    const built = buildFormPayload(id, formInfo, item, cfg);
+    if (built.skipReason) {
+      return { ok: false, skipped: true, message: built.skipReason };
+    }
+
+    // 3. POST 保存
+    const resp = await fetchWithRetry(formInfo.action, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      body: built.params.toString(),
+    }, { retries: 3 });
+
+    const text = await resp.text();
+    if (/\/login/.test(resp.url || '') && !/collectBoxForm/.test(text)) {
+      const err = new Error('登录状态失效，请重新登录');
+      err.fatalAuth = true;
+      throw err;
+    }
+
+    // 4. 可选严格回读校验
+    if (cfg.verify) {
+      await sleep(300);
+      const checkInfo = await loadInterestFormWithEntries(id);
+      if (cfg.statusId != null && checkInfo.origInterest !== String(cfg.statusId)) {
+        throw new Error('回读校验未通过：收藏状态未变为目标值');
+      }
+      if (!cfg.ignoreParams && cfg.tagMode === 'overwrite') {
+        const expected = parseTagInput(cfg.tagsText).map((s) => s.toLowerCase()).sort().join('|');
+        const actual = parseOldTags(checkInfo.origTags).map((s) => s.toLowerCase()).sort().join('|');
+        if (expected !== actual) throw new Error('回读校验未通过：标签未完全生效');
+      }
+    }
+
+    // 5. 可选：一键看/玩过/读过时自动补完章节进度（官方私有接口）
+    let progressNote = '';
+    if (cfg.statusId === STATUS.collect && cfg.progressComplete && [1, 2, 6].includes(Number(item.typeId))) {
+      try {
+        const pResp = await fetchWithRetry('/p1/collections/subjects/' + encodeURIComponent(id), {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+          body: JSON.stringify({ type: 2, progress: true }),
+        }, { retries: 1, timeoutMs: 20000 });
+        await pResp.json().catch(() => ({}));
+        progressNote = '，已补完章节进度';
+      } catch (e) {
+        if (e && e.abortedByUser) throw e;
+        progressNote = '（章节进度补全未成功，可手动点格子）';
+      }
+    }
+
+    return { ok: true, message: built.changesText + progressNote };
+  }
+
+  async function loadInterestFormWithEntries(subjectId) {
+    const resp = await fetchWithRetry('/update/' + encodeURIComponent(subjectId), { method: 'GET' });
+    const finalUrl = resp.url || '';
+    const html = await resp.text();
+    if (/\/login/.test(finalUrl) && !/collectBoxForm/.test(html)) {
+      const err = new Error('登录状态失效，请刷新页面重新登录');
+      err.fatalAuth = true;
+      throw err;
+    }
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    let form = doc.getElementById('collectBoxForm');
+    if (!form) {
+      const forms = Array.from(doc.querySelectorAll('form'));
+      form = forms.find((f) => (f.getAttribute('action') || '').includes('interest/update')) || null;
+    }
+    if (!form) {
+      throw new Error('未找到收藏表单（可能未登录或被网站验证拦截）');
+    }
+
+    const checkedInterest = form.querySelector('input[name="interest"]:checked');
+    const origInterest = checkedInterest ? String(checkedInterest.value) : '';
+    const tagsInput = form.querySelector('#tags, [name="tags"]');
+    const origTags = tagsInput ? String(tagsInput.value || '') : '';
+    const commentInput = form.querySelector('[name="comment"]');
+    const origComment = commentInput ? String(commentInput.value || '') : '';
+    const ratingChecked = form.querySelector('input[name="rating"]:checked');
+    const origRating = ratingChecked ? String(ratingChecked.value) : '0';
+    const privacyCheckbox = form.querySelector('input[name="privacy"]');
+    const origPrivacy = !!(privacyCheckbox && privacyCheckbox.checked);
+    const privacyValue = (privacyCheckbox && privacyCheckbox.value) || '1';
+
+    // 用原生 FormData 收集表单所有字段（保留隐藏域如 formhash 等）
+    const rawEntries = [];
+    try {
+      const fd = new FormData(form);
+      for (const pair of fd.entries()) rawEntries.push(pair);
+    } catch (_) {}
+
+    let action = form.getAttribute('action') || '';
+    if (!action) action = `/subject/${subjectId}/interest/update`;
+    const actionUrl = new URL(action, location.origin);
+
+    return {
+      action: actionUrl.pathname + actionUrl.search,
+      origInterest,
+      origTags,
+      origComment,
+      origRating,
+      origPrivacy,
+      privacyValue,
+      rawEntries,
+    };
+  }
+
+  /* ========================= 批量队列调度 ========================= */
+
+  async function runBatch(cfg, overrideItems) {
+    if (runner.running) {
+      toast('已有批量任务正在运行中');
+      return;
+    }
+    if (!isLoggedIn()) {
+      toast('请先登录 Bangumi 账号，再执行批量整理', 3600);
+      return;
+    }
+
+    const sourceItems = overrideItems || Array.from(selectedMap.values());
+    // 重新刷新 DOM 引用
+    const fresh = collectPageItems();
+    const freshMap = new Map(fresh.map((x) => [x.id, x]));
+    const queue = sourceItems.map((it) => freshMap.get(it.id) || it);
+
+    if (!queue.length) {
+      toast('请先勾选要整理的条目', 2800);
+      return;
+    }
+
+    runner.running = true;
+    runner.paused = false;
+    runner.stopRequested = false;
+    runner.total = queue.length;
+    runner.done = 0;
+    runner.success = 0;
+    runner.failed = 0;
+    runner.skipped = 0;
+    runner.lastParams = cfg;
+    runner.statusMap.clear();
+    for (const it of queue) runner.statusMap.set(it.id, { state: 'pending', text: '等待中' });
+
+    openPanel(); // 确保面板可见以展示进度
+    setControlsRunningState();
+    addLog(`开始批量整理，共 ${queue.length} 个条目；间隔 ${settings.intervalMs}ms`, 'info');
+    updateProgressUI();
+
+    for (let i = 0; i < queue.length; i++) {
+      if (runner.stopRequested) {
+        for (let j = i; j < queue.length; j++) {
+          const rest = queue[j];
+          runner.statusMap.set(rest.id, { state: 'skip', text: '未执行（已停止）' });
+          runner.skipped++;
+        }
+        runner.done = queue.length;
+        updateProgressUI();
+        renderSelectedList();
+        break;
+      }
+
+      // 暂停等待循环
+      while (runner.paused && !runner.stopRequested) {
+        updateProgressUI('已暂停');
+        await sleep(250);
+      }
+      if (runner.stopRequested) continue;
+
+      const item = queue[i];
+      runner.currentTitle = item.title;
+      runner.statusMap.set(item.id, { state: 'run', text: '处理中…' });
+      markItemPageBadge(item.id, '处理中', 'run');
+      updateProgressUI();
+      renderSelectedList();
+
+      try {
+        const res = await processOneItem(item, cfg);
+        if (res.skipped) {
+          runner.skipped++;
+          runner.statusMap.set(item.id, { state: 'skip', text: '跳过：' + res.message });
+          addLog(`⏭ [${escapePlain(item.title)}] 跳过：${res.message}`, 'warn');
+          markItemPageBadge(item.id, '已跳过', '');
+        } else {
+          runner.success++;
+          runner.statusMap.set(item.id, { state: 'ok', text: res.message });
+          addLog(`✅ [${escapePlain(item.title)}] ${res.message}`, 'ok');
+          markItemPageBadge(item.id, '✔ ' + res.message.slice(0, 16), 'ok');
+        }
+      } catch (err) {
+        if (err && err.abortedByUser) {
+          runner.statusMap.set(item.id, { state: 'skip', text: '已停止' });
+          runner.skipped++;
+          addLog(`⏹ [${escapePlain(item.title)}] 已被手动停止`, 'warn');
+          continue;
+        }
+        runner.failed++;
+        const msg = (err && err.message) ? err.message : String(err);
+        runner.statusMap.set(item.id, { state: 'fail', text: '失败：' + msg });
+        addLog(`❌ [${escapePlain(item.title)}] ${msg}`, 'err');
+        markItemPageBadge(item.id, '✘ ' + msg.slice(0, 14), 'fail');
+        if (err && err.fatalAuth) {
+          addLog('登录态已失效，批量任务自动中止。请重新登录后再试！', 'err');
+          toast('登录失效，已中止批量任务', 4500);
+          runner.stopRequested = true;
+        }
+      }
+
+      runner.done++;
+      updateProgressUI();
+      renderSelectedList();
+
+      // 请求间隔（最后一条后不额外等待）
+      if (i < queue.length - 1 && !runner.stopRequested) {
+        const interval = Math.max(120, Number(settings.intervalMs) || 600);
+        await sleep(interval);
+      }
+    }
+
+    runner.running = false;
+    runner.paused = false;
+    runner.currentTitle = '';
+    setControlsRunningState();
+    updateProgressUI();
+    renderSelectedList();
+    addLog(`本轮结束：成功 ${runner.success}，失败 ${runner.failed}，跳过/未执行 ${runner.skipped}，共 ${runner.total}`, runner.failed ? 'warn' : 'info');
+    toast(`批量整理结束：成功 ${runner.success}，失败 ${runner.failed}，跳过 ${runner.skipped}`, 4200);
+  }
+
+  function escapePlain(s) {
+    return String(s || '').replace(/\s+/g, ' ');
+  }
+
+  function markItemPageBadge(subjectId, text, kind) {
+    const itemEl = document.querySelector(`#browserItemList #item_${subjectId}, #browserItemList li[id="item_${subjectId}"]`)
+      || Array.from(document.querySelectorAll('#browserItemList > *')).find((el) => {
+        const a = el.querySelector('h3 a[href*="/subject/"]');
+        return a && a.getAttribute('href').includes('/subject/' + subjectId);
+      });
+    if (!itemEl) return;
+    const h3 = itemEl.querySelector('h3') || itemEl.querySelector('.inner') || itemEl;
+    let badge = h3.querySelector(':scope .' + NS + '-result-badge');
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.className = NS + '-result-badge';
+      h3.appendChild(badge);
+    }
+    badge.className = NS + '-result-badge ' + (kind || '');
+    badge.textContent = text;
+  }
+
+  /* ========================= 面板 UI ========================= */
+
+  const panelState = {
+    open: false,
+    minimized: false,
+    panelEl: null,
+    shadeEl: null,
+    listRenderLimit: 300,
+  };
+
+  function buildPanelDOM() {
+    if (document.getElementById(NS + '-panel-root')) return;
+
+    const shade = document.createElement('div');
+    shade.id = NS + '-shade';
+    shade.style.display = 'none';
+    shade.addEventListener('mousedown', (e) => {
+      if (e.target === shade && !runner.running) minimizePanel(false); // 运行中点击遮罩不隐藏，避免误以为丢失
+    });
+    document.body.appendChild(shade);
+
+    const root = document.createElement('div');
+    root.id = NS + '-panel-root';
+    root.innerHTML = `
+      <div class="${NS}-modal" id="${NS}-modal" role="dialog" aria-label="批量一键整理面板">
+        <div class="${NS}-m-header" id="${NS}-m-drag">
+          <h3>⚡ Bangumi 批量一键整理 <span style="font-size:11px;font-weight:normal;opacity:.92;">状态 · 标签 · 评分 · 短评 · 隐私</span></h3>
+          <button type="button" id="${NS}-btn-min" title="最小化（后台继续运行）">—</button>
+          <button type="button" id="${NS}-btn-close" title="关闭（运行中仅最小化）">×</button>
+        </div>
+        <div class="${NS}-m-body" id="${NS}-m-body">
+
+          <div class="${NS}-sec">
+            <div class="${NS}-sec-title">
+              <span>一、一键修改收藏状态（对勾选的条目立即生效）</span>
+              <label style="font-weight:normal;font-size:12px;cursor:pointer;color:#666;">
+                <input type="checkbox" id="${NS}-cfg-ignore"> 忽略下方其他参数，仅改状态
+              </label>
+            </div>
+            <div class="${NS}-status-grid" id="${NS}-status-grid">
+              <button type="button" class="${NS}-st-btn s-wish" data-st="1"></button>
+              <button type="button" class="${NS}-st-btn" data-st="2"></button>
+              <button type="button" class="${NS}-st-btn s-do" data-st="3"></button>
+              <button type="button" class="${NS}-st-btn s-hold" data-st="4">搁置</button>
+              <button type="button" class="${NS}-st-btn s-drop" data-st="5">抛弃</button>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:7px;font-size:11px;color:#777;">
+              <span>按钮文案显示偏好：</span>
+              <select id="${NS}-cfg-verbpref" style="padding:2px 6px;font-size:11px;border-radius:4px;border:1px solid #ccc;">
+                <option value="auto">按各条目类型自动对应（动画/三次元=看，游戏=玩，书=读，音乐=听）</option>
+                <option value="看">统一用「看」字（想看/看过/在看）</option>
+                <option value="玩">统一用「玩」字（想玩/玩过/在玩）</option>
+                <option value="读">统一用「读」字（想读/读过/在读）</option>
+                <option value="听">统一用「听」字（想听/听过/在听）</option>
+              </select>
+              <span id="${NS}-verb-tip" class="${NS}-muted"></span>
+            </div>
+          </div>
+
+          <div class="${NS}-sec">
+            <div class="${NS}-sec-title">
+              <span>二、标签等整理参数（默认「不修改」的项目会完整保留原值，不会清空）</span>
+            </div>
+            <div class="${NS}-form-row">
+              <label class="${NS}-lbl" for="${NS}-cfg-tagmode">标签操作</label>
+              <select id="${NS}-cfg-tagmode" style="width:180px;">
+                <option value="none">不修改标签（默认）</option>
+                <option value="append">追加标签（保留原有标签）</option>
+                <option value="overwrite">覆盖标签（替换原有全部标签）</option>
+                <option value="remove">移除指定标签（从原标签中删去）</option>
+              </select>
+              <input type="text" id="${NS}-cfg-tags" class="${NS}-grow" placeholder="输入标签，多个用空格、逗号或换行分隔（标签内不能含空格）">
+            </div>
+            <div class="${NS}-form-row" style="align-items:flex-start;">
+              <label class="${NS}-lbl">常用标签</label>
+              <div style="flex:1;">
+                <div class="${NS}-chips" id="${NS}-chips"></div>
+                <div class="${NS}-muted" style="margin-top:3px;">点击上方标签小圆片可快速加入输入框（已自动抓取页面右侧收藏标签）</div>
+              </div>
+            </div>
+            <div class="${NS}-form-row">
+              <label class="${NS}-lbl" for="${NS}-cfg-rating">评分</label>
+              <select id="${NS}-cfg-rating" style="width:160px;">
+                <option value="keep">不修改评分（默认）</option>
+                <option value="10">10 分（满分）</option>
+                <option value="9">9 分</option>
+                <option value="8">8 分</option>
+                <option value="7">7 分</option>
+                <option value="6">6 分</option>
+                <option value="5">5 分</option>
+                <option value="4">4 分</option>
+                <option value="3">3 分</option>
+                <option value="2">2 分</option>
+                <option value="1">1 分</option>
+                <option value="0">0（清除原评分）</option>
+              </select>
+              <label class="${NS}-lbl" for="${NS}-cfg-privacy" style="width:auto;margin-left:10px;">可见性</label>
+              <select id="${NS}-cfg-privacy" style="width:150px;">
+                <option value="keep">不修改（默认）</option>
+                <option value="public">公开</option>
+                <option value="private">仅自己可见</option>
+              </select>
+            </div>
+            <div class="${NS}-form-row">
+              <label class="${NS}-lbl" for="${NS}-cfg-commentmode">短评吐槽</label>
+              <select id="${NS}-cfg-commentmode" style="width:140px;">
+                <option value="keep">不修改短评（默认）</option>
+                <option value="set">设置为自定义内容</option>
+                <option value="clear">清空短评</option>
+              </select>
+              <input type="text" id="${NS}-cfg-comment" class="${NS}-grow" placeholder="自定义短评内容（选择「设置为自定义内容」后生效）" disabled>
+            </div>
+            <div class="${NS}-form-row">
+              <label class="${NS}-lbl" for="${NS}-cfg-defstatus">未收藏处理</label>
+              <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px;">
+                <input type="checkbox" id="${NS}-cfg-skipuncollected"> 跳过未收藏的条目
+              </label>
+              <span class="${NS}-muted">仅改标签等且条目未收藏时，默认标为：</span>
+              <select id="${NS}-cfg-defstatus" style="width:115px;font-size:12px;padding:2px 4px;">
+                <option value="1">想X（想看/想玩…）</option>
+                <option value="2">X过（看过/玩过…）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="${NS}-sec">
+            <div class="${NS}-sec-title">
+              <span>三、已勾选条目（与页面勾选实时同步）</span>
+              <span style="font-weight:normal;font-size:12px;">
+                <button type="button" class="${NS}-btn" id="${NS}-sel-invert" style="padding:2px 8px;font-size:11px;">反选本页</button>
+                <button type="button" class="${NS}-btn" id="${NS}-sel-clear" style="padding:2px 8px;font-size:11px;margin-left:4px;">清空勾选</button>
+              </span>
+            </div>
+            <div class="${NS}-form-row" style="margin-bottom:6px;">
+              <input type="search" id="${NS}-sel-search" placeholder="在已选列表中搜索标题…" class="${NS}-grow">
+              <button type="button" class="${NS}-btn" id="${NS}-sel-add-page" title="把本页所有可见条目加入勾选">加选本页全部可见</button>
+            </div>
+            <div class="${NS}-sel-box" id="${NS}-sel-box"></div>
+            <div class="${NS}-muted" id="${NS}-sel-summary" style="margin-top:4px;"></div>
+          </div>
+
+          <div class="${NS}-sec">
+            <div class="${NS}-sec-title">
+              <span>四、执行与进度</span>
+              <span class="${NS}-muted">先读取每条原有收藏再合并提交，保护原标签/短评</span>
+            </div>
+            <div class="${NS}-form-row">
+              <label class="${NS}-lbl" for="${NS}-cfg-interval">请求间隔</label>
+              <input type="number" id="${NS}-cfg-interval" min="150" max="10000" step="50" style="width:90px;"> ms
+              <label style="display:inline-flex;align-items:center;gap:4px;margin-left:8px;cursor:pointer;font-size:12px;">
+                <input type="checkbox" id="${NS}-cfg-progress"> 标为已看/玩过/读过时补完章节进度
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:4px;margin-left:8px;cursor:pointer;font-size:12px;" title="每次保存后再读一次确认真的写入成功，开启后耗时翻倍">
+                <input type="checkbox" id="${NS}-cfg-verify"> 严格回读校验
+              </label>
+            </div>
+            <div class="${NS}-prog-wrap"><div class="${NS}-prog-bar" id="${NS}-prog-bar"></div></div>
+            <div style="display:flex;justify-content:space-between;font-size:12px;color:#555;" id="${NS}-prog-text">尚未开始</div>
+
+            <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:center;">
+              <button type="button" class="${NS}-btn ${NS}-main" id="${NS}-run-params">▶ 按下方参数执行整理</button>
+              <button type="button" class="${NS}-btn" id="${NS}-btn-pause" disabled>⏸ 暂停</button>
+              <button type="button" class="${NS}-btn ${NS}-btn-danger" id="${NS}-btn-stop" disabled>⏹ 停止</button>
+              <button type="button" class="${NS}-btn" id="${NS}-btn-retry" title="只对上一轮失败的条目重新执行上一次参数">↻ 重试失败项</button>
+              <span style="flex:1"></span>
+              <button type="button" class="${NS}-btn" id="${NS}-btn-export">导出日志</button>
+              <button type="button" class="${NS}-btn" id="${NS}-btn-refresh" title="刷新页面查看最新显示效果">刷新页面</button>
+            </div>
+            <div class="${NS}-log-box" id="${NS}-log-box"></div>
+          </div>
+
+        </div>
+      </div>
+    `;
+    document.body.appendChild(root);
+
+    // 最小化气泡
+    const mini = document.createElement('div');
+    mini.id = NS + '-mini-bubble';
+    mini.textContent = '展开批量整理';
+    mini.addEventListener('click', () => restorePanel());
+    document.body.appendChild(mini);
+
+    // 绑定面板内部事件
+    bindPanelEvents();
+    updateStatusButtonsText();
+    loadDefaultPanelFormValues();
+    renderChips();
+    renderSelectedList();
+  }
+
+  function loadDefaultPanelFormValues() {
+    const $ = (id) => document.getElementById(id);
+    const intervalEl = $(NS + '-cfg-interval');
+    if (intervalEl) intervalEl.value = String(settings.intervalMs || 600);
+    const verbEl = $(NS + '-cfg-verbpref');
+    if (verbEl) verbEl.value = settings.verbPref || 'auto';
+    const progEl = $(NS + '-cfg-progress');
+    if (progEl) progEl.checked = !!settings.progressComplete;
+    const tagsEl = $(NS + '-cfg-tags');
+    if (tagsEl && !tagsEl.value && settings.lastTagsText) tagsEl.value = settings.lastTagsText;
+    const defStEl = $(NS + '-cfg-defstatus');
+    if (defStEl) defStEl.value = settings.lastDefaultStatusForTag || '1';
+  }
+
+  function bindPanelEvents() {
+    const $ = (id) => document.getElementById(NS + '-' + id);
+
+    $('btn-min').addEventListener('click', () => minimizePanel(false));
+    $('btn-close').addEventListener('click', () => {
+      if (runner.running) {
+        minimizePanel(false);
+        toast('任务仍在后台运行，点击右下角胶囊可再次打开面板', 3200);
+      } else {
+        closePanel();
+      }
+    });
+
+    // 拖拽移动面板（通过 transform 调整位置）
+    const modal = $('modal');
+    const header = $('m-drag');
+    let dragging = false, startX = 0, startY = 0, curDx = 0, curDy = 0;
+    header.addEventListener('mousedown', (e) => {
+      if (e.target.closest('button')) return;
+      dragging = true;
+      startX = e.clientX - curDx;
+      startY = e.clientY - curDy;
+      modal.classList.add(NS + '-dragging');
+      const onMove = (ev) => {
+        if (!dragging) return;
+        curDx = ev.clientX - startX;
+        curDy = ev.clientY - startY;
+        // 限制在视口合理范围
+        const maxX = window.innerWidth * 0.45;
+        const maxY = window.innerHeight * 0.4;
+        curDx = Math.max(-maxX, Math.min(maxX, curDx));
+        curDy = Math.max(-maxY, Math.min(maxY, curDy));
+        modal.style.transform = `translate(calc(-50% + ${curDx}px), ${curDy}px)`;
+      };
+      const onUp = () => {
+        dragging = false;
+        modal.classList.remove(NS + '-dragging');
+        document.removeEventListener('mousemove', onMove);
+        document.removeEventListener('mouseup', onUp);
+      };
+      document.addEventListener('mousemove', onMove);
+      document.addEventListener('mouseup', onUp);
+    });
+
+    $('cfg-verbpref').addEventListener('change', (e) => {
+      settings.verbPref = e.target.value;
+      saveSettings();
+      updateStatusButtonsText();
+    });
+
+    $('cfg-interval').addEventListener('change', (e) => {
+      const v = Math.max(150, Math.min(10000, Number(e.target.value) || 600));
+      e.target.value = String(v);
+      settings.intervalMs = v;
+      saveSettings();
+    });
+
+    $('cfg-progress').addEventListener('change', (e) => {
+      settings.progressComplete = e.target.checked;
+      saveSettings();
+    });
+
+    $('cfg-tags').addEventListener('input', (e) => {
+      settings.lastTagsText = e.target.value;
+      saveSettings();
+    });
+
+    $('cfg-defstatus').addEventListener('change', (e) => {
+      settings.lastDefaultStatusForTag = e.target.value;
+      saveSettings();
+    });
+
+    $('cfg-commentmode').addEventListener('change', (e) => {
+      $('cfg-comment').disabled = e.target.value !== 'set';
+      if (e.target.value === 'set') $('cfg-comment').focus();
+    });
+
+    // 五个一键状态按钮
+    document.querySelectorAll('#' + NS + '-status-grid [data-st]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const st = Number(btn.getAttribute('data-st'));
+        triggerBatch({ statusId: st });
+      });
+    });
+
+    $('run-params').addEventListener('click', () => {
+      triggerBatch({ statusId: null });
+    });
+
+    $('btn-pause').addEventListener('click', () => {
+      if (!runner.running) return;
+      runner.paused = !runner.paused;
+      $('btn-pause').textContent = runner.paused ? '▶ 继续' : '⏸ 暂停';
+      addLog(runner.paused ? '已请求暂停（当前请求完成后暂停）' : '继续执行', 'info');
+      setControlsRunningState();
+    });
+
+    $('btn-stop').addEventListener('click', () => {
+      if (!runner.running) return;
+      runner.stopRequested = true;
+      runner.paused = false;
+      if (runner.abortController) {
+        try { runner.abortController.abort(); } catch (_) {}
+      }
+      addLog('正在停止批量任务…', 'warn');
+      setControlsRunningState();
+    });
+
+    $('btn-retry').addEventListener('click', () => {
+      if (runner.running) return;
+      const failedIds = Array.from(runner.statusMap.entries())
+        .filter(([, v]) => v.state === 'fail')
+        .map(([k]) => String(k));
+      if (!failedIds.length) {
+        toast('当前没有失败项需要重试');
+        return;
+      }
+      if (!runner.lastParams) {
+        toast('没有可复用的上次参数');
+        return;
+      }
+      const items = failedIds.map((id) => selectedMap.get(id) || pageItemsMap.get(id) || { id, title: '条目 #' + id, typeId: getPageDefaultTypeId() });
+      triggerBatch(runner.lastParams, items, true);
+    });
+
+    $('btn-export').addEventListener('click', exportLogs);
+    $('btn-refresh').addEventListener('click', () => {
+      if (runner.running) {
+        toast('批量任务正在运行，请等结束或停止后再刷新');
+        return;
+      }
+      location.reload();
+    });
+
+    $('sel-invert').addEventListener('click', () => {
+      for (const item of collectPageItems()) {
+        if (selectedMap.has(item.id)) selectedMap.delete(item.id);
+        else selectedMap.set(item.id, item);
+      }
+      syncAllSelectionUI();
+    });
+    $('sel-clear').addEventListener('click', () => {
+      selectedMap.clear();
+      syncAllSelectionUI();
+    });
+    $('sel-search').addEventListener('input', () => renderSelectedList());
+    $('sel-add-page').addEventListener('click', () => {
+      for (const item of collectPageItems()) {
+        if (isElementVisible(item.el)) selectedMap.set(item.id, item);
+      }
+      syncAllSelectionUI();
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && panelState.open && !panelState.minimized) {
+        minimizePanel(false);
+      }
+    });
+  }
+
+  function collectUiParams() {
+    const $ = (id) => document.getElementById(id);
+    const tagMode = $(NS + '-cfg-tagmode').value;
+    const tagsText = $(NS + '-cfg-tags').value;
+    return {
+      tagMode,
+      tagsText,
+      rating: $(NS + '-cfg-rating').value,
+      commentMode: $(NS + '-cfg-commentmode').value,
+      commentText: $(NS + '-cfg-comment').value,
+      privacyMode: $(NS + '-cfg-privacy').value,
+      skipUncollected: $(NS + '-cfg-skipuncollected').checked,
+      defaultStatusForTag: $(NS + '-cfg-defstatus').value,
+      progressComplete: $(NS + '-cfg-progress').checked,
+      verify: $(NS + '-cfg-verify').checked,
+      ignoreParams: $(NS + '-cfg-ignore').checked,
+      intervalMs: Math.max(150, Number($(NS + '-cfg-interval').value) || settings.intervalMs),
+    };
+  }
+
+  function triggerBatch(partial, customItems, skipConfirm) {
+    if (runner.running) {
+      toast('已有批量任务正在运行，请先等待完成或点击停止');
+      return;
+    }
+    const ui = collectUiParams();
+    const cfg = Object.assign({}, ui, partial || {});
+    // 一键状态按钮点击时：如果勾选了“忽略下方参数”，临时覆盖 ignoreParams 为 true 用于本次；不改动用户表单勾选状态
+    if (partial && partial.statusId != null) {
+      // cfg.ignoreParams 已取自复选框，保留用户选择即可
+    } else {
+      cfg.ignoreParams = false; // 「按参数执行整理」按钮始终尊重下方所有参数
+    }
+    settings.intervalMs = cfg.intervalMs;
+    saveSettings();
+
+    const items = customItems || Array.from(selectedMap.values());
+    if (!items.length) {
+      toast('请先勾选要整理的条目（可用上方「全选本屏」「按类型勾选」或 Shift 连选）', 3600);
+      return;
+    }
+
+    // 校验参数有效性
+    const tagOpActive = !cfg.ignoreParams && cfg.tagMode !== 'none' && String(cfg.tagsText || '').trim() !== '';
+    const tagClearAll = !cfg.ignoreParams && cfg.tagMode === 'overwrite' && String(cfg.tagsText || '').trim() === '';
+    const hasAnyParam = cfg.statusId != null || tagOpActive || tagClearAll ||
+      (!cfg.ignoreParams && cfg.rating !== 'keep') ||
+      (!cfg.ignoreParams && cfg.commentMode !== 'keep') ||
+      (!cfg.ignoreParams && cfg.privacyMode !== 'keep');
+
+    if (!hasAnyParam) {
+      toast('请至少选择一种修改：点击上方一键状态按钮，或在参数区选择标签/评分/短评/隐私修改', 3800);
+      return;
+    }
+
+    // 生成确认摘要
+    const lines = [];
+    lines.push(`即将对勾选的 ${items.length} 个条目执行批量整理：`);
+    if (cfg.statusId != null) {
+      lines.push(`• 收藏状态：统一改为「${statusLabel(cfg.statusId, null, cfg.verbPref === 'auto' ? '' : cfg.verbPref) || statusLabel(cfg.statusId, 2, '看') }」${cfg.verbPref === 'auto' ? '（按条目各自类型自动对应：看/玩/读/听）' : ''}`);
+      if (cfg.statusId === STATUS.collect && cfg.progressComplete) lines.push('• 同时补完章节进度：开启');
+    }
+    if (!cfg.ignoreParams) {
+      if (cfg.tagMode === 'append' && tagOpActive) lines.push(`• 标签：追加 ${parseTagInput(cfg.tagsText).map((t) => '「' + t + '」').join('')}（保留原标签）`);
+      if (cfg.tagMode === 'remove' && tagOpActive) lines.push(`• 标签：移除 ${parseTagInput(cfg.tagsText).map((t) => '「' + t + '」').join('')}`);
+      if (cfg.tagMode === 'overwrite') lines.push(`• 标签：【覆盖】全部原有标签为「${parseTagInput(cfg.tagsText).join(' ') || '（空，清空全部标签！）'}」`);
+      if (cfg.rating !== 'keep') lines.push(`• 评分：${cfg.rating === '0' ? '清除评分' : cfg.rating + ' 分'}`);
+      if (cfg.commentMode === 'set') lines.push(`• 短评：修改为「${String(cfg.commentText || '').slice(0, 60)}」`);
+      if (cfg.commentMode === 'clear') lines.push('• 短评：清空原短评');
+      if (cfg.privacyMode !== 'keep') lines.push(`• 可见性：${cfg.privacyMode === 'private' ? '仅自己可见' : '公开'}`);
+    }
+    if (cfg.skipUncollected) lines.push('• 将跳过未收藏的条目');
+    lines.push(`• 请求间隔：${cfg.intervalMs}ms（自动重试网络错误，限流自动减速）`);
+    lines.push('', '是否确认开始执行？');
+
+    if (!skipConfirm) {
+      if (!window.confirm(lines.join('\n'))) return;
+    } else {
+      // 失败重试也弹出简化确认，避免误触
+      if (!window.confirm(`确认按上次参数重试这 ${items.length} 个失败条目？`)) return;
+    }
+
+    runBatch(cfg, items);
+  }
+
+  function updateStatusButtonsText() {
+    const pref = settings.verbPref || 'auto';
+    const countMap = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+    document.querySelectorAll('#' + NS + '-status-grid [data-st]').forEach((btn) => {
+      const st = Number(btn.getAttribute('data-st'));
+      let labelHtml = '';
+      let subHtml = '';
+      if (st === 4 || st === 5) {
+        labelHtml = escapeHtml(statusLabel(st, null, '看'));
+        subHtml = st === 4 ? '暂时放下' : '不再接触';
+      } else if (pref !== 'auto') {
+        labelHtml = escapeHtml(statusLabel(st, null, pref));
+        subHtml = st === 1 ? '标记为想看/想玩' : st === 2 ? '标记为已完成' : '标记为进行中';
+      } else {
+        // auto 模式：分析当前已勾选条目的类型分布
+        const typesPresent = new Set();
+        for (const it of selectedMap.values()) {
+          if (it.typeId && SUBJECT_TYPES[it.typeId]) typesPresent.add(SUBJECT_TYPES[it.typeId].verb);
+        }
+        const verbs = Array.from(typesPresent);
+        if (verbs.length === 1) {
+          labelHtml = escapeHtml(statusLabel(st, null, verbs[0]));
+          subHtml = '匹配所选类型';
+        } else if (verbs.length === 0) {
+          const pageType = getPageDefaultTypeId();
+          labelHtml = escapeHtml(statusLabel(st, pageType, '看'));
+          subHtml = '按条目类型自动适配';
+        } else {
+          // 混合类型：主文案用简洁的 想X / X过 / 在X，下方小字列出当前涉及的动词
+          labelHtml = st === 1 ? '想X' : st === 2 ? 'X过' : '在X';
+          subHtml = '按类型对应：' + verbs.join(' / ');
+        }
+      }
+      btn.innerHTML = `${labelHtml}<small>${subHtml}</small>`;
+      btn.title = `对当前勾选的 ${selectedMap.size} 个条目批量设为「${statusLabel(st, 2, pref === 'auto' ? '' : pref) || statusLabel(st, 2, '看')}」等状态（未在下方选择修改的标签、评分、短评均保留原值）`;
+    });
+  }
+
+  function renderChips() {
+    const box = document.getElementById(NS + '-chips');
+    if (!box) return;
+    // 收集页面 #userTagList 中的个人常用标签
+    const tags = [];
+    const seen = new Set();
+    document.querySelectorAll('#userTagList a, .tagList a, .tag_list a').forEach((a) => {
+      const t = (a.textContent || '').replace(/\s*\d+\s*$/, '').trim();
+      const low = t.toLowerCase();
+      if (t && !/\s/.test(t) && t.length <= 30 && !seen.has(low) && tags.length < 36) {
+        seen.add(low);
+        tags.push(t);
+      }
+    });
+    // 默认推荐几个常用整理标签放在前面（若页面已有标签则不重复）
+    const presets = ['补番计划', '待整理', '二刷', '重温', '已通关', '白金神作'];
+    for (const p of presets) {
+      const low = p.toLowerCase();
+      if (!seen.has(low) && tags.length < 36) {
+        seen.add(low);
+        tags.unshift(p);
+      }
+    }
+
+    box.innerHTML = '';
+    for (const t of tags) {
+      const chip = document.createElement('span');
+      chip.className = NS + '-chip';
+      chip.textContent = '+ ' + t;
+      chip.title = '点击加入标签输入框';
+      chip.addEventListener('click', () => {
+        const input = document.getElementById(NS + '-cfg-tags');
+        const modeSel = document.getElementById(NS + '-cfg-tagmode');
+        if (modeSel.value === 'none') modeSel.value = 'append';
+        const cur = parseTagInput(input.value);
+        if (!cur.some((x) => x.toLowerCase() === t.toLowerCase())) {
+          cur.push(t);
+          input.value = cur.join(' ');
+        }
+        input.dispatchEvent(new Event('input'));
+      });
+      box.appendChild(chip);
+    }
+  }
+
+  function renderSelectedList() {
+    const box = document.getElementById(NS + '-sel-box');
+    if (!box) return;
+    const kwEl = document.getElementById(NS + '-sel-search');
+    const kw = kwEl ? kwEl.value.trim().toLowerCase() : '';
+    const all = Array.from(selectedMap.values()).filter((it) => !kw || it.title.toLowerCase().includes(kw));
+
+    updateStatusButtonsText();
+
+    const show = all.slice(0, panelState.listRenderLimit);
+    const frag = document.createDocumentFragment();
+    if (!all.length) {
+      const empty = document.createElement('div');
+      empty.style.cssText = 'padding:14px;text-align:center;color:#999;font-size:12px;';
+      empty.textContent = selectedMap.size === 0
+        ? '尚未勾选条目。可最小化面板在页面上直接勾选，或使用上方「加选本页全部可见」。注：仅支持动画/游戏/书籍/音乐/三次元条目（/subject/），纯角色、人物、章节、话题关联不参与收藏状态与收藏标签。'
+        : '没有符合搜索词的已选条目。';
+      box.innerHTML = '';
+      box.appendChild(empty);
+    } else {
+      for (const it of show) {
+        const row = document.createElement('div');
+        row.className = NS + '-sel-row';
+        const st = runner.statusMap.get(it.id);
+        const stCls = st ? (st.state === 'ok' ? 'ok' : st.state === 'fail' ? 'fail' : st.state === 'run' ? 'run' : '') : '';
+        const stTxt = st ? escapeHtml(st.text.slice(0, 24)) : '已勾选';
+        row.innerHTML = `
+          <span class="${NS}-type-tag">${escapeHtml(typeBadgeText(it.typeId))}</span>
+          <a href="${escapeHtml(it.href)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(it.title)}">${escapeHtml(it.title)}</a>
+          <span class="${NS}-row-st ${stCls}" title="${st ? escapeHtml(st.text) : ''}">${stTxt}</span>
+          <button type="button" class="${NS}-btn" style="padding:0 7px;font-size:11px;line-height:20px;" title="取消勾选此条目">×</button>
+        `;
+        row.querySelector('button').addEventListener('click', () => {
+          selectedMap.delete(it.id);
+          syncAllSelectionUI();
+        });
+        frag.appendChild(row);
+      }
+      box.innerHTML = '';
+      box.appendChild(frag);
+    }
+
+    const sum = document.getElementById(NS + '-sel-summary');
+    if (sum) {
+      sum.textContent = `已勾选共 ${selectedMap.size} 项` +
+        (kw ? `（搜索筛选出 ${all.length} 项）` : '') +
+        (all.length > panelState.listRenderLimit ? `（仅预览前 ${panelState.listRenderLimit} 项，批量执行不受预览限制，仍处理全部 ${selectedMap.size} 项）` : '');
+    }
+  }
+
+  function openPanel() {
+    buildPanelDOM();
+    const root = document.getElementById(NS + '-panel-root');
+    const shade = document.getElementById(NS + '-shade');
+    root.style.display = 'block';
+    shade.style.display = 'none'; // 不用全屏遮罩挡住页面勾选，方便用户开着面板边勾边操作！
+    const modal = document.getElementById(NS + '-modal');
+    modal.style.display = 'flex';
+    panelState.open = true;
+    panelState.minimized = false;
+    document.getElementById(NS + '-mini-bubble').style.display = 'none';
+
+    // 默认浮在右上角偏中位置，不挡中间列表（首次默认居中靠上即可，用户可拖动）
+    loadDefaultPanelFormValues();
+    renderChips();
+    renderSelectedList();
+    updateProgressUI();
+    setControlsRunningState();
+  }
+
+  function minimizePanel(restoreToCenter) {
+    const modal = document.getElementById(NS + '-modal');
+    const root = document.getElementById(NS + '-panel-root');
+    if (!modal || !root) return;
+    modal.style.display = 'none';
+    root.style.display = 'none';
+    panelState.minimized = true;
+    const mini = document.getElementById(NS + '-mini-bubble');
+    if (mini) mini.style.display = 'block';
+    updateMiniBubble();
+  }
+
+  function restorePanel() {
+    openPanel();
+  }
+
+  function closePanel() {
+    if (runner.running) {
+      minimizePanel(false);
+      return;
+    }
+    const root = document.getElementById(NS + '-panel-root');
+    const shade = document.getElementById(NS + '-shade');
+    if (root) root.style.display = 'none';
+    if (shade) shade.style.display = 'none';
+    panelState.open = false;
+    panelState.minimized = false;
+    const mini = document.getElementById(NS + '-mini-bubble');
+    if (mini) mini.style.display = 'none';
+  }
+
+  function updateMiniBubble() {
+    const mini = document.getElementById(NS + '-mini-bubble');
+    if (!mini) return;
+    if (runner.running) {
+      mini.textContent = `⏳ 批量整理中：${runner.done}/${runner.total}（成功 ${runner.success}）点击展开`;
+    } else {
+      mini.textContent = `⚡ 批量整理面板（已选 ${selectedMap.size}）点击展开`;
+    }
+  }
+
+  function setControlsRunningState() {
+    const $ = (id) => document.getElementById(NS + '-' + id);
+    const running = runner.running;
+    ['status-grid', 'run-params', 'cfg-tagmode', 'cfg-tags', 'cfg-rating', 'cfg-privacy', 'cfg-commentmode'].forEach((key) => {
+      const el = $(key);
+      if (!el) return;
+      if (el.id === NS + '-status-grid') {
+        el.querySelectorAll('button').forEach((b) => { b.disabled = running; });
+      } else {
+        el.disabled = running;
+      }
+    });
+    const pauseBtn = $('btn-pause');
+    const stopBtn = $('btn-stop');
+    if (pauseBtn) {
+      pauseBtn.disabled = !running;
+      pauseBtn.textContent = runner.paused ? '▶ 继续' : '⏸ 暂停';
+    }
+    if (stopBtn) stopBtn.disabled = !running;
+    updateMiniBubble();
+  }
+
+  function updateProgressUI(forceText) {
+    const bar = document.getElementById(NS + '-prog-bar');
+    const text = document.getElementById(NS + '-prog-text');
+    const pct = runner.total > 0 ? Math.round((runner.done / runner.total) * 100) : 0;
+    if (bar) bar.style.width = pct + '%';
+    if (text) {
+      text.textContent = (runner.running
+        ? `进度：${runner.done} / ${runner.total}（${pct}%） · 成功 ${runner.success} · 失败 ${runner.failed} · 跳过 ${runner.skipped} ｜ 当前：${runner.currentTitle}`
+        : runner.done > 0
+          ? `已完成：成功 ${runner.success} · 失败 ${runner.failed} · 跳过 ${runner.skipped}（共 ${runner.total}）`
+          : `已勾选 ${selectedMap.size} 项 · 尚未开始执行`) + (forceText ? ' ｜ ' + forceText : '');
+    }
+    updateMiniBubble();
+  }
+
+  function addLog(line, cls) {
+    const box = document.getElementById(NS + '-log-box');
+    if (!box) return;
+    const div = document.createElement('div');
+    if (cls) div.className = 'l-' + cls;
+    const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    div.textContent = `[${ts}] ${line}`;
+    box.appendChild(div);
+    // 限制日志 DOM 节点数避免无限增长
+    while (box.children.length > 1500) box.removeChild(box.firstChild);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function exportLogs() {
+    const box = document.getElementById(NS + '-log-box');
+    const text = box ? Array.from(box.children).map((d) => d.textContent).join('\n') : '';
+    if (!text) {
+      toast('暂无日志可导出');
+      return;
+    }
+    const blob = new Blob(['﻿' + text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `bangumi-batch-organizer-${new Date().toISOString().replace(/[:.]/g, '-')}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  /* ========================= 动态监听与初始化 ========================= */
+
+  function isSelfNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.id && String(node.id).startsWith(NS)) return true;
+    if (node.classList) {
+      for (const c of node.classList) {
+        if (c && c.startsWith(NS)) return true;
+      }
+    }
+    if (node.closest && node.closest(`#${NS}-panel-root, .${NS}-toolbar, #${NS}-toast-box, #${NS}-mini-bubble`)) return true;
+    return false;
+  }
+
+  function startMutationObserver() {
+    let timer = null;
+    const observer = new MutationObserver((mutations) => {
+      let hasRelevant = false;
+      for (const m of mutations) {
+        // 过滤我们自己的节点变动与属性变动，防止死循环
+        if (m.type === 'attributes') continue;
+        const added = Array.from(m.addedNodes || []);
+        const removed = Array.from(m.removedNodes || []);
+        const meaningfulAdd = added.filter((n) => n.nodeType === 1 && !isSelfNode(n));
+        // 如果移除的节点里包含页面 item 或整个列表，也需要重扫
+        const meaningfulRemove = removed.some((n) => n.nodeType === 1 && !isSelfNode(n) && (n.id === 'browserItemList' || n.id === 'indexCatBox' || (n.matches && (n.matches('li[id^="item_"]') || n.querySelector && n.querySelector('li[id^="item_"]')))));
+        if (meaningfulAdd.length || meaningfulRemove) {
+          hasRelevant = true;
+          break;
+        }
+      }
+      if (!hasRelevant) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        placeEntryButton();
+        placeToolbar();
+        ensureItemCheckboxes();
+      }, 250);
+    });
+
+    observer.observe(document.body, { childList: true, subtree: true });
+  }
+
+  function boot() {
+    if (!isSupportedListPage()) return;
+    injectStyles();
+    placeEntryButton();
+    placeToolbar();
+    ensureItemCheckboxes();
+    installPageClickDelegation();
+    startMutationObserver();
+
+    // 兜底定时器（低频，确保收藏目录按钮异步出现或 Ajax 导航后仍能正确定位）
+    setInterval(() => {
+      if (document.hidden) return;
+      if (!isSupportedListPage()) return;
+      placeEntryButton();
+      ensureItemCheckboxes();
+    }, 3000);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => setTimeout(boot, 300), { once: true });
+  } else {
+    setTimeout(boot, 300);
+  }
+})();
