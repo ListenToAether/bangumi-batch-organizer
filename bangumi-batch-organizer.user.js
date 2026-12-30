@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Bangumi 目录批量一键整理（状态/标签/评分）
 // @namespace    https://bgm.tv/
-// @version      1.0.0
-// @description  在目录「收藏目录」按钮旁（及收藏列表工具栏）增加批量一键整理：批量点选/勾选、一键看过/玩过/读过/听过、在看/在玩、想看/想玩等自由切换，支持批量追加/覆盖/移除标签、评分、短评、隐私与可选补完章节进度。
+// @version      1.1.0
+// @description  在目录/收藏列表上方工具条提供「一键整理已选项」：批量点选/勾选、一键看过/玩过/读过/听过、在看/在玩切换，支持追加/覆盖/移除标签、评分、短评，支持慢速串行与小并发加速两种模式。
 // @author       ListenToAether
 // @license      MIT
 // @homepageURL  https://github.com/ListenToAether/bangumi-batch-organizer
@@ -157,6 +157,8 @@
 
   const DEFAULT_SETTINGS = {
     intervalMs: 600,
+    execMode: 'serial',      // serial（慢速串行·最安全） | parallel（小并发加速）
+    concurrency: 3,          // 小并发模式下的同时执行数（2–5）
     verbPref: 'auto',        // auto | 看 | 玩 | 读 | 听（按钮与提示的显示文案偏好）
     checkboxesEnabled: true, // 是否在页面条目上显示勾选框
     progressComplete: false, // 标为看/玩过等时是否补完章节进度
@@ -333,7 +335,9 @@
     running: false,
     paused: false,
     stopRequested: false,
-    abortController: null,
+    abortControllers: new Set(), // 当前所有进行中的请求控制器（点停止时统一中断）
+    rateLimitUntil: 0,           // 触发 429 时的全局冷却截止时间戳，避免并发同时撞限流
+    activeTitles: new Set(),     // 正在处理中的条目标题集合（用于并发进度展示）
     total: 0,
     done: 0,
     success: 0,
@@ -343,6 +347,16 @@
     lastParams: null,
     statusMap: new Map(), // id -> { state: 'pending'|'ok'|'fail'|'skip', text: string }
   };
+
+  // 可被打断的等待：点「停止」时最多约 100ms 内立即返回，不必干等间隔或退避结束
+  async function sleepInterruptible(ms) {
+    const end = Date.now() + Math.max(0, Number(ms) || 0);
+    while (Date.now() < end) {
+      if (runner.stopRequested) return;
+      const left = end - Date.now();
+      await sleep(Math.min(100, Math.max(20, left)));
+    }
+  }
 
   /* ========================= 样式 ========================= */
 
@@ -801,6 +815,14 @@
   }
 
   function placeEntryButton() {
+    // 按用户要求：不再在顶部「收藏目录」旁或排序栏插入重复的胶囊入口按钮，
+    // 只保留列表上方工具条右侧的「⚡ 一键整理已选项」。若发现残留旧按钮则移除。
+    const oldBtn = document.getElementById(NS + '-entry');
+    if (oldBtn) oldBtn.remove();
+  }
+
+  // 旧版顶部胶囊按钮放置逻辑（已停用，不再调用）
+  function legacyPlaceEntryButton() {
     if (!isSupportedListPage()) return;
     let btn = document.getElementById(NS + '-entry');
     if (!btn) btn = createEntryButton();
@@ -1182,8 +1204,17 @@
         e.abortedByUser = true;
         throw e;
       }
+      // 若此前有并发请求触发 429，先等全局冷却结束，避免多个 worker 一起撞限流
+      while (Date.now() < runner.rateLimitUntil && !runner.stopRequested) {
+        await sleep(Math.min(200, Math.max(20, runner.rateLimitUntil - Date.now())));
+      }
+      if (runner.stopRequested) {
+        const e = new Error('已手动停止');
+        e.abortedByUser = true;
+        throw e;
+      }
       const ctrl = new AbortController();
-      runner.abortController = ctrl;
+      runner.abortControllers.add(ctrl);
       const timeoutMs = (cfg && cfg.timeoutMs) || 25000;
       const timer = setTimeout(() => {
         try { ctrl.abort(); } catch (_) {}
@@ -1197,15 +1228,22 @@
           ...options,
         });
         clearTimeout(timer);
-        runner.abortController = null;
+        runner.abortControllers.delete(ctrl);
 
         if (resp.status === 429 || resp.status >= 500) {
           // 限流或服务器错误：指数退避后重试
           lastErr = new Error('HTTP ' + resp.status + (resp.status === 429 ? '（触发限流，自动减速）' : '（服务器繁忙）'));
-          if (resp.status === 429) extraDelay += 4000;
+          if (resp.status === 429) {
+            extraDelay += 4000;
+            runner.rateLimitUntil = Math.max(runner.rateLimitUntil, Date.now() + 6000);
+            if (!runner._last429LogAt || Date.now() - runner._last429LogAt > 5000) {
+              runner._last429LogAt = Date.now();
+              addLog('⚠️ 检测到 Bangumi 限流（HTTP 429）：已启动全局冷却并自动减速重试，无需手动干预', 'warn');
+            }
+          }
           attempt++;
           if (attempt > maxRetries) throw lastErr;
-          await sleep(1800 * attempt + extraDelay);
+          await sleepInterruptible(1800 * attempt + extraDelay);
           continue;
         }
         if (!resp.ok) {
@@ -1214,7 +1252,7 @@
         return resp;
       } catch (err) {
         clearTimeout(timer);
-        runner.abortController = null;
+        runner.abortControllers.delete(ctrl);
         if (err && (err.abortedByUser || runner.stopRequested)) {
           const e = new Error('已手动停止');
           e.abortedByUser = true;
@@ -1223,7 +1261,7 @@
         lastErr = err.name === 'AbortError' ? new Error('请求超时（' + Math.round(timeoutMs / 1000) + '秒）') : err;
         attempt++;
         if (attempt > maxRetries) throw lastErr;
-        await sleep(1500 * attempt);
+        await sleepInterruptible(1500 * attempt);
       }
     }
     throw lastErr || new Error('请求失败');
@@ -1450,6 +1488,9 @@
   /* ========================= 批量队列调度 ========================= */
 
   async function runBatch(cfg, overrideItems) {
+    if (cfg && cfg.execMode === 'parallel') {
+      return runBatchParallel(cfg, overrideItems);
+    }
     if (runner.running) {
       toast('已有批量任务正在运行中');
       return;
@@ -1560,6 +1601,150 @@
     runner.running = false;
     runner.paused = false;
     runner.currentTitle = '';
+    setControlsRunningState();
+    updateProgressUI();
+    renderSelectedList();
+    addLog(`本轮结束：成功 ${runner.success}，失败 ${runner.failed}，跳过/未执行 ${runner.skipped}，共 ${runner.total}`, runner.failed ? 'warn' : 'info');
+    toast(`批量整理结束：成功 ${runner.success}，失败 ${runner.failed}，跳过 ${runner.skipped}`, 4200);
+  }
+
+  function abortAllActiveRequests() {
+    for (const ctrl of Array.from(runner.abortControllers)) {
+      try { ctrl.abort(); } catch (_) {}
+    }
+  }
+
+  // 并发模式下的单条处理（计数与状态集中在此，JS 单线程事件循环下对 runner 计数自增是安全的）
+  async function processQueueItem(item, cfg) {
+    runner.statusMap.set(item.id, { state: 'run', text: '处理中…' });
+    runner.activeTitles.add(item.title);
+    runner.currentTitle = item.title;
+    markItemPageBadge(item.id, '处理中', 'run');
+    updateProgressUI();
+    renderSelectedList();
+
+    try {
+      const res = await processOneItem(item, cfg);
+      if (res.skipped) {
+        runner.skipped++;
+        runner.statusMap.set(item.id, { state: 'skip', text: '跳过：' + res.message });
+        addLog(`⏭ [${escapePlain(item.title)}] 跳过：${res.message}`, 'warn');
+        markItemPageBadge(item.id, '已跳过', '');
+      } else {
+        runner.success++;
+        runner.statusMap.set(item.id, { state: 'ok', text: res.message });
+        addLog(`✅ [${escapePlain(item.title)}] ${res.message}`, 'ok');
+        markItemPageBadge(item.id, '✔ ' + res.message.slice(0, 16), 'ok');
+      }
+    } catch (err) {
+      if (err && err.abortedByUser) {
+        runner.statusMap.set(item.id, { state: 'skip', text: '已停止' });
+        runner.skipped++;
+        addLog(`⏹ [${escapePlain(item.title)}] 已被手动停止`, 'warn');
+      } else {
+        runner.failed++;
+        const msg = (err && err.message) ? err.message : String(err);
+        runner.statusMap.set(item.id, { state: 'fail', text: '失败：' + msg });
+        addLog(`❌ [${escapePlain(item.title)}] ${msg}`, 'err');
+        markItemPageBadge(item.id, '✘ ' + msg.slice(0, 14), 'fail');
+        if (err && err.fatalAuth) {
+          addLog('登录态已失效，批量任务自动中止。请重新登录后再试！', 'err');
+          toast('登录失效，已中止批量任务', 4500);
+          runner.stopRequested = true;
+          abortAllActiveRequests();
+        }
+      }
+    } finally {
+      runner.activeTitles.delete(item.title);
+      runner.done++;
+      updateProgressUI();
+      renderSelectedList();
+    }
+  }
+
+  // 小并发 worker 池调度：固定 N 个并发通道同时处理队列，遇 429 全局冷却，支持暂停/继续/立即停止
+  async function runBatchParallel(cfg, overrideItems) {
+    if (runner.running) {
+      toast('已有批量任务正在运行中');
+      return;
+    }
+    if (!isLoggedIn()) {
+      toast('请先登录 Bangumi 账号，再执行批量整理', 3600);
+      return;
+    }
+
+    const sourceItems = overrideItems || Array.from(selectedMap.values());
+    const fresh = collectPageItems();
+    const freshMap = new Map(fresh.map((x) => [x.id, x]));
+    const queue = sourceItems.map((it) => freshMap.get(it.id) || it);
+
+    if (!queue.length) {
+      toast('请先勾选要整理的条目', 2800);
+      return;
+    }
+
+    const concurrency = Math.max(2, Math.min(5, Math.round(Number(cfg.concurrency) || settings.concurrency || 3)));
+    const interval = Math.max(100, Number(cfg.intervalMs != null ? cfg.intervalMs : settings.intervalMs) || 600);
+
+    runner.running = true;
+    runner.paused = false;
+    runner.stopRequested = false;
+    runner.rateLimitUntil = 0;
+    runner.abortControllers.clear();
+    runner.activeTitles.clear();
+    runner.total = queue.length;
+    runner.done = 0;
+    runner.success = 0;
+    runner.failed = 0;
+    runner.skipped = 0;
+    runner.lastParams = Object.assign({}, cfg, { execMode: 'parallel', concurrency });
+    runner.statusMap.clear();
+    for (const it of queue) runner.statusMap.set(it.id, { state: 'pending', text: '等待中' });
+
+    openPanel();
+    setControlsRunningState();
+    addLog(`开始批量整理，共 ${queue.length} 个条目；模式：小并发加速（同时 ${concurrency} 条），通道间隔 ${interval}ms`, 'info');
+    updateProgressUI();
+
+    let nextIndex = 0;
+    const worker = async () => {
+      while (!runner.stopRequested) {
+        while (runner.paused && !runner.stopRequested) {
+          updateProgressUI('已暂停');
+          await sleep(200);
+        }
+        if (runner.stopRequested) break;
+
+        const i = nextIndex++;
+        if (i >= queue.length) break;
+
+        await processQueueItem(queue[i], cfg);
+
+        // 通道间隔：完成一条后间隔指定毫秒再取下一条（队列已空或已停止则不等待）
+        if (!runner.stopRequested && nextIndex < queue.length) {
+          await sleepInterruptible(interval);
+        }
+      }
+    };
+
+    const workers = [];
+    for (let k = 0; k < concurrency; k++) workers.push(worker());
+    await Promise.all(workers);
+
+    // 收尾：将未开始即停止的 pending 项统一计为跳过，保证 成功+失败+跳过 = 总数
+    for (const it of queue) {
+      const st = runner.statusMap.get(it.id);
+      if (st && st.state === 'pending') {
+        runner.statusMap.set(it.id, { state: 'skip', text: '未执行（已停止）' });
+        runner.skipped++;
+      }
+    }
+    runner.done = runner.total;
+
+    runner.running = false;
+    runner.paused = false;
+    runner.currentTitle = '';
+    runner.activeTitles.clear();
     setControlsRunningState();
     updateProgressUI();
     renderSelectedList();
@@ -1735,9 +1920,20 @@
               <span>四、执行与进度</span>
               <span class="${NS}-muted">先读取每条原有收藏再合并提交，保护原标签/短评</span>
             </div>
+            <div class="${NS}-form-row" style="margin-bottom:6px;">
+              <label class="${NS}-lbl" for="${NS}-cfg-execmode">执行模式</label>
+              <select id="${NS}-cfg-execmode" style="width:230px;">
+                <option value="serial">慢速串行（最安全，逐条执行）</option>
+                <option value="parallel">小并发加速（多路并行，快但有风控风险）</option>
+              </select>
+              <label class="${NS}-lbl" for="${NS}-cfg-concurrency" style="margin-left:10px;">并发数</label>
+              <input type="number" id="${NS}-cfg-concurrency" min="2" max="5" step="1" style="width:60px;" title="同时处理的条目数，建议 2–3，最大 5（并发越高越容易触发 Bangumi 限流 429）">
+              <span class="${NS}-muted" style="font-size:11px;">（建议 2–3，最大 5；串行模式不生效）</span>
+            </div>
             <div class="${NS}-form-row">
               <label class="${NS}-lbl" for="${NS}-cfg-interval">请求间隔</label>
               <input type="number" id="${NS}-cfg-interval" min="150" max="10000" step="50" style="width:90px;"> ms
+              <span class="${NS}-muted" style="font-size:11px;">（串行：每条之间的间隔；并发：每条通道完成一条后的间隔）</span>
               <label style="display:inline-flex;align-items:center;gap:4px;margin-left:8px;cursor:pointer;font-size:12px;">
                 <input type="checkbox" id="${NS}-cfg-progress"> 标为已看/玩过/读过时补完章节进度
               </label>
@@ -1780,10 +1976,24 @@
     renderSelectedList();
   }
 
+  function syncExecModeUI() {
+    const modeEl = document.getElementById(NS + '-cfg-execmode');
+    const concEl = document.getElementById(NS + '-cfg-concurrency');
+    if (!modeEl || !concEl) return;
+    const isParallel = modeEl.value === 'parallel';
+    concEl.disabled = !isParallel || runner.running;
+    concEl.style.opacity = isParallel ? '1' : '0.5';
+  }
+
   function loadDefaultPanelFormValues() {
     const $ = (id) => document.getElementById(id);
     const intervalEl = $(NS + '-cfg-interval');
     if (intervalEl) intervalEl.value = String(settings.intervalMs || 600);
+    const modeEl = $(NS + '-cfg-execmode');
+    if (modeEl) modeEl.value = settings.execMode === 'parallel' ? 'parallel' : 'serial';
+    const concEl = $(NS + '-cfg-concurrency');
+    if (concEl) concEl.value = String(Math.max(2, Math.min(5, Math.round(Number(settings.concurrency) || 3))));
+    syncExecModeUI();
     const verbEl = $(NS + '-cfg-verbpref');
     if (verbEl) verbEl.value = settings.verbPref || 'auto';
     const progEl = $(NS + '-cfg-progress');
@@ -1851,6 +2061,19 @@
       saveSettings();
     });
 
+    $('cfg-execmode').addEventListener('change', (e) => {
+      settings.execMode = e.target.value === 'parallel' ? 'parallel' : 'serial';
+      saveSettings();
+      syncExecModeUI();
+    });
+
+    $('cfg-concurrency').addEventListener('change', (e) => {
+      const v = Math.max(2, Math.min(5, Math.round(Number(e.target.value) || 3)));
+      e.target.value = String(v);
+      settings.concurrency = v;
+      saveSettings();
+    });
+
     $('cfg-progress').addEventListener('change', (e) => {
       settings.progressComplete = e.target.checked;
       saveSettings();
@@ -1895,9 +2118,7 @@
       if (!runner.running) return;
       runner.stopRequested = true;
       runner.paused = false;
-      if (runner.abortController) {
-        try { runner.abortController.abort(); } catch (_) {}
-      }
+      abortAllActiveRequests();
       addLog('正在停止批量任务…', 'warn');
       setControlsRunningState();
     });
@@ -1971,6 +2192,8 @@
       verify: $(NS + '-cfg-verify').checked,
       ignoreParams: $(NS + '-cfg-ignore').checked,
       intervalMs: Math.max(150, Number($(NS + '-cfg-interval').value) || settings.intervalMs),
+      execMode: $(NS + '-cfg-execmode').value === 'parallel' ? 'parallel' : 'serial',
+      concurrency: Math.max(2, Math.min(5, Math.round(Number($(NS + '-cfg-concurrency').value) || settings.concurrency || 3))),
     };
   }
 
@@ -1988,6 +2211,8 @@
       cfg.ignoreParams = false; // 「按参数执行整理」按钮始终尊重下方所有参数
     }
     settings.intervalMs = cfg.intervalMs;
+    settings.execMode = cfg.execMode;
+    settings.concurrency = cfg.concurrency;
     saveSettings();
 
     const items = customItems || Array.from(selectedMap.values());
@@ -2026,7 +2251,12 @@
       if (cfg.privacyMode !== 'keep') lines.push(`• 可见性：${cfg.privacyMode === 'private' ? '仅自己可见' : '公开'}`);
     }
     if (cfg.skipUncollected) lines.push('• 将跳过未收藏的条目');
-    lines.push(`• 请求间隔：${cfg.intervalMs}ms（自动重试网络错误，限流自动减速）`);
+    if (cfg.execMode === 'parallel') {
+      lines.push(`• 执行模式：小并发加速（同时 ${cfg.concurrency} 条并行，通道间隔 ${cfg.intervalMs}ms）`);
+      lines.push('  ⚠️ 并发模式更快但请求更密集，可能触发 Bangumi 限流（已内置 429 全局冷却与自动重试）');
+    } else {
+      lines.push(`• 请求间隔：${cfg.intervalMs}ms（慢速串行·安全模式，自动重试网络错误，限流自动减速）`);
+    }
     lines.push('', '是否确认开始执行？');
 
     if (!skipConfirm) {
@@ -2236,7 +2466,7 @@
   function setControlsRunningState() {
     const $ = (id) => document.getElementById(NS + '-' + id);
     const running = runner.running;
-    ['status-grid', 'run-params', 'cfg-tagmode', 'cfg-tags', 'cfg-rating', 'cfg-privacy', 'cfg-commentmode'].forEach((key) => {
+    ['status-grid', 'run-params', 'cfg-tagmode', 'cfg-tags', 'cfg-rating', 'cfg-privacy', 'cfg-commentmode', 'cfg-execmode'].forEach((key) => {
       const el = $(key);
       if (!el) return;
       if (el.id === NS + '-status-grid') {
@@ -2245,6 +2475,7 @@
         el.disabled = running;
       }
     });
+    syncExecModeUI();
     const pauseBtn = $('btn-pause');
     const stopBtn = $('btn-stop');
     if (pauseBtn) {
@@ -2261,8 +2492,12 @@
     const pct = runner.total > 0 ? Math.round((runner.done / runner.total) * 100) : 0;
     if (bar) bar.style.width = pct + '%';
     if (text) {
+      const activeArr = Array.from(runner.activeTitles);
+      const currentText = activeArr.length <= 1
+        ? (activeArr[0] || runner.currentTitle || '调度中…')
+        : activeArr.slice(0, 2).join('、') + (activeArr.length > 2 ? ` 等 ${activeArr.length} 条并行` : '');
       text.textContent = (runner.running
-        ? `进度：${runner.done} / ${runner.total}（${pct}%） · 成功 ${runner.success} · 失败 ${runner.failed} · 跳过 ${runner.skipped} ｜ 当前：${runner.currentTitle}`
+        ? `进度：${runner.done} / ${runner.total}（${pct}%） · 成功 ${runner.success} · 失败 ${runner.failed} · 跳过 ${runner.skipped} ｜ 当前：${currentText}`
         : runner.done > 0
           ? `已完成：成功 ${runner.success} · 失败 ${runner.failed} · 跳过 ${runner.skipped}（共 ${runner.total}）`
           : `已勾选 ${selectedMap.size} 项 · 尚未开始执行`) + (forceText ? ' ｜ ' + forceText : '');
