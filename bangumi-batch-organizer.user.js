@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bangumi 目录批量一键整理（状态/标签/评分）
 // @namespace    https://bgm.tv/
-// @version      1.2.0
+// @version      1.2.1
 // @description  在目录/收藏列表上方工具条提供「一键整理已选项」：批量点选/勾选、一键看过/玩过/读过/听过、在看/在玩切换，支持追加/覆盖/移除标签、评分、短评，支持慢速串行与小并发加速两种模式。
 // @author       ListenToAether
 // @license      MIT
@@ -1834,7 +1834,7 @@
                 <option value="overwrite">覆盖标签（替换原有全部标签）</option>
                 <option value="remove">移除指定标签（从原标签中删去）</option>
               </select>
-              <input type="text" id="${NS}-cfg-tags" class="${NS}-grow" placeholder="输入标签，多个用空格、逗号或换行分隔（标签内不能含空格）">
+              <input type="text" id="${NS}-cfg-tags" class="${NS}-grow" placeholder="">
             </div>
             <div class="${NS}-form-row" style="align-items:flex-start;">
               <label class="${NS}-lbl">常用标签</label>
@@ -1842,11 +1842,21 @@
                 <div class="${NS}-chips" id="${NS}-chips"></div>
               </div>
             </div>
+            <div class="${NS}-form-row" style="align-items:flex-start;">
+              <label class="${NS}-lbl">热门标签</label>
+              <div style="flex:1;">
+                <div style="display:flex;align-items:flex-start;gap:6px;">
+                  <div class="${NS}-chips" id="${NS}-hot-chips" style="margin-top:0;flex:1;"></div>
+                  <button type="button" class="${NS}-btn" id="${NS}-hot-refresh" style="padding:1px 7px;font-size:12px;line-height:20px;flex-shrink:0;" title="重新收集本页条目热门标签">↻</button>
+                </div>
+                <div id="${NS}-hot-progress" style="font-size:11px;color:#888;margin-top:2px;"></div>
+              </div>
+            </div>
             <div class="${NS}-form-row">
               <label class="${NS}-lbl" for="${NS}-cfg-rating">评分</label>
               <select id="${NS}-cfg-rating" style="width:160px;">
                 <option value="keep">不修改评分</option>
-                <option value="10">10 分（满分）</option>
+                <option value="10">10 分</option>
                 <option value="9">9 分</option>
                 <option value="8">8 分</option>
                 <option value="7">7 分</option>
@@ -1981,7 +1991,14 @@
     const progEl = $(NS + '-cfg-progress');
     if (progEl) progEl.checked = !!settings.progressComplete;
     const tagsEl = $(NS + '-cfg-tags');
-    if (tagsEl && !tagsEl.value && settings.lastTagsText) tagsEl.value = settings.lastTagsText;
+    if (tagsEl && !tagsEl.value && settings.lastTagsText) {
+      const cleanedTags = sanitizeSavedTagsText(settings.lastTagsText);
+      tagsEl.value = cleanedTags;
+      if (cleanedTags !== settings.lastTagsText) {
+        settings.lastTagsText = cleanedTags;
+        saveSettings();
+      }
+    }
     const defStEl = $(NS + '-cfg-defstatus');
     if (defStEl) defStEl.value = settings.lastDefaultStatusForTag || '1';
   }
@@ -2035,6 +2052,11 @@
       e.target.value = String(v);
       settings.intervalMs = v;
       saveSettings();
+    });
+
+    const hotRefreshBtn = $('hot-refresh');
+    if (hotRefreshBtn) hotRefreshBtn.addEventListener('click', () => {
+      ensureHotTagsCollect(true);
     });
 
     $('cfg-execmode').addEventListener('change', (e) => {
@@ -2283,7 +2305,7 @@
     });
   }
 
-  // 常见动画制作公司标签识别（规范化去空格/点/横线后精确匹配，避免误伤普通标签）
+  // 常见动画制作公司标签识别（规范化去空格/点/横线后精确匹配）
   function isStudioTag(name) {
     const norm = String(name || '').toLowerCase().replace(/[\s.\-_&'’]/g, '');
     if (!norm) return false;
@@ -2294,12 +2316,13 @@
       '动画工房', 'lidenfilms', 'actas', 'satelight', 'davidproduction', 'aic', 'silverlink',
       'c2c', 'synergysp', 'trigger', 'gohands', 'emtsquared', 'passione', 'tnk', 'asread', 'studiodeen',
       '東映アニメーション', '东映动画', '东映アニメーション', 'studiobind', 'studiovoln', 'studio3hz',
-      'tmsentertainment', 'gallop', 'khara', 'comixwavefilms', 'graphinica', 'studiomassa', 'studiochizu'
+      'tmsentertainment', 'gallop', 'khara', 'comixwavefilms', 'graphinica', 'studiomassa', 'studiochizu',
+      'diomedea', 'diomedéa', 'olm'
     ];
     return studios.indexOf(norm) !== -1;
   }
 
-  // 新番季度标签：返回 [下一季度, 当前季度]，按 1/4/7/10 月四季循环；如 2026年12月 -> ['2027年1月', '2026年10月']
+  // 新番季度标签：[下一季度, 当前季度]，按 1/4/7/10 月四季循环
   function getSeasonTagLabels() {
     const now = new Date();
     const y = now.getFullYear();
@@ -2315,44 +2338,328 @@
     return /^\d{4}年\d{1,2}月$/.test(String(name || '').trim());
   }
 
-  // 常用标签：汇总当前页面各目录/标签云出现的标签并按热度合并计数；
-  // 优先「剧场版 / OVA / TV」等形式标签、动画制作公司标签、当前与下一新番季度标签，其余热门标签少量补足；
-  // 标签文字只显示纯标签名（不带人数数字，如 21A-1Pictures 显示为 A-1Pictures），总数最多 20 个。
+  function isValidTagName(name) {
+    if (typeof name !== 'string') return false;
+    const t = name.trim();
+    if (!t || t.length > 30 || /\s/.test(t)) return false;
+    if (t === '更多' || t === '收起' || t === '更多+' || t === '+') return false;
+    return true;
+  }
+
+  // 纯文本拆分「人数 + 标签名」：通吃 179剧场版 / 剧场版 179 / 剧场版179 / 532026年7月 / 21A-1Pictures
+  function splitRawTagText(raw) {
+    const s = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!s) return null;
+    if (/^\d{4}年\d{1,2}月$/.test(s)) return { name: s, count: 1 };
+
+    // 季度标签粘连保护（年份本身是 4 位数字，绝不能把 2026 当人数）
+    let m = s.match(/^(?:(\d{1,5})\s*)?((?:19|20)\d{2}年\d{1,2}月)(?:\s*(\d{1,5}))?\s*$/);
+    if (m) {
+      const cnt = m[1] ? parseInt(m[1], 10) : (m[3] ? parseInt(m[3], 10) : 1);
+      return { name: m[2], count: cnt || 1 };
+    }
+
+    // 括号包裹人数：剧场版(179)
+    m = s.match(/^(.*?)[（(]\s*(\d{1,6})\s*[)）]\s*$/);
+    if (m && m[1].trim()) return { name: m[1].trim(), count: parseInt(m[2], 10) || 1 };
+
+    // 空格分隔：科幻 271 / 1999 280（尾部数字是人数）
+    m = s.match(/^(.+?)\s+(\d{1,6})$/);
+    if (m && m[1].trim()) return { name: m[1].trim(), count: parseInt(m[2], 10) || 1 };
+
+    // 头部数字+空格：179 剧场版
+    m = s.match(/^(\d{1,6})\s+(.+)$/);
+    if (m && m[2].trim()) return { name: m[2].trim(), count: parseInt(m[1], 10) || 1 };
+
+    // 尾部数字粘连：剧场版179（末尾连续数字且前面以非数字结尾）
+    m = s.match(/^(.+?\D)(\d{1,5})$/);
+    if (m && m[1].trim()) return { name: m[1].trim(), count: parseInt(m[2], 10) || 1 };
+
+    // 头部数字粘连：179剧场版 / 21A-1Pictures / 1OLM
+    m = s.match(/^(\d{1,5})(\D.*)$/);
+    if (m && m[2].trim()) return { name: m[2].trim(), count: parseInt(m[1], 10) || 1 };
+
+    return { name: s, count: 1 };
+  }
+
+  // 从标签链接提取 { name, count }：子元素人数 -> href(/tag/ 或 ?tag=) -> 文本拆分
+  function parseTagLink(a) {
+    if (!a) return null;
+    const raw = (a.textContent || '').replace(/\s+/g, ' ').trim();
+
+    // 1) 子元素中存在独立纯数字元素（如 <span class="count">179</span>），移除后取剩余为标签名
+    try {
+      const clone = a.cloneNode(true);
+      const leaves = Array.from(clone.querySelectorAll('*'));
+      for (const el of leaves) {
+        if (el.children.length === 0) {
+          const t = (el.textContent || '').trim();
+          const mm = t.match(/^[（(]?\s*(\d{1,6})\s*[)）]?$/);
+          if (mm) {
+            const cnt = parseInt(mm[1], 10) || 1;
+            if (el.parentNode) el.parentNode.removeChild(el);
+            const restName = (clone.textContent || '').trim();
+            if (isValidTagName(restName)) return { name: restName, count: cnt };
+            break;
+          }
+        }
+      }
+    } catch (_) {}
+
+    // 2) href 提取标签名（兼容 /tag/xxx 与 ?tag=xxx / &tag=xxx 筛选链接）
+    const href = a.getAttribute('href') || '';
+    let hrefName = '';
+    const hm = href.match(/\/tag\/([^?#]+)/) || href.match(/[?&]tag=([^&#]+)/);
+    if (hm) {
+      try { hrefName = decodeURIComponent(hm[1]).trim(); } catch (_) { hrefName = hm[1].trim(); }
+    }
+    if (isValidTagName(hrefName)) {
+      const lowRaw = raw.toLowerCase();
+      const lowName = hrefName.toLowerCase();
+      const idx = lowRaw.indexOf(lowName);
+      if (idx >= 0) {
+        const rest = raw.slice(0, idx) + ' ' + raw.slice(idx + hrefName.length);
+        const dm = rest.match(/(\d{1,6})/);
+        const cnt = dm ? (parseInt(dm[1], 10) || 1) : 1;
+        return { name: hrefName, count: cnt };
+      }
+      return { name: hrefName, count: 1 };
+    }
+
+    // 3) 纯文本拆分兜底
+    const sp = splitRawTagText(raw);
+    if (sp && isValidTagName(sp.name)) return sp;
+    return null;
+  }
+
+  // 汇总当前页面标签云/筛选标签链接的热度
+  function collectPageTagMap() {
+    const map = new Map();
+    const sel = 'a[href*="/tag/"], a[href*="?tag="], a[href*="&tag="], #userTagList a, .tagList a, .tag_list a, .tag-cloud a, .sideTags a';
+    document.querySelectorAll(sel).forEach((a) => {
+      const p = parseTagLink(a);
+      if (!p || !isValidTagName(p.name) || isQuarterTag(p.name)) return;
+      const low = p.name.toLowerCase();
+      const prev = map.get(low);
+      if (prev) prev.count += p.count;
+      else map.set(low, { name: p.name, count: p.count });
+    });
+    return map;
+  }
+
+  // 清洗旧的缓存标签文本（仅当拆出的干净名字确实出现在页面标签集合里才替换，绝不误伤用户自定义标签）
+  function sanitizeSavedTagsText(text) {
+    try {
+      const curTags = parseTagInput(text || '');
+      if (!curTags.length) return text || '';
+      const knownMap = collectPageTagMap();
+      const out = [];
+      const seen = new Set();
+      for (const tok of curTags) {
+        let t = tok;
+        if (!knownMap.has(tok.toLowerCase()) && !isQuarterTag(tok)) {
+          const sp = splitRawTagText(tok);
+          if (sp && isValidTagName(sp.name) && sp.name.toLowerCase() !== tok.toLowerCase()) {
+            if (knownMap.has(sp.name.toLowerCase()) || isQuarterTag(sp.name)) t = sp.name;
+          }
+        }
+        const low = t.toLowerCase();
+        if (!seen.has(low)) { seen.add(low); out.push(t); }
+      }
+      return out.join(' ');
+    } catch (_) {
+      return text || '';
+    }
+  }
+
+  function buildTagChip(t) {
+    const chip = document.createElement('span');
+    chip.className = NS + '-chip';
+    chip.textContent = t;
+    chip.title = '点击加入标签「' + t + '」到输入框';
+    chip.addEventListener('click', () => {
+      const input = document.getElementById(NS + '-cfg-tags');
+      const modeSel = document.getElementById(NS + '-cfg-tagmode');
+      if (!input || !modeSel) return;
+      if (modeSel.value === 'none') modeSel.value = 'append';
+      const cur = parseTagInput(input.value);
+      if (!cur.some((x) => x.toLowerCase() === t.toLowerCase())) {
+        cur.push(t);
+        input.value = cur.join(' ');
+      }
+      input.dispatchEvent(new Event('input'));
+    });
+    return chip;
+  }
+
+  // ==================== 热门标签（收集本页显示的各条目详情页「大家标注为」标签） ====================
+  const hotTagState = { token: 0, cacheKey: '', tags: [], running: false };
+  const lastCommonTagSet = { set: new Set() };
+
+  function renderHotChips(list) {
+    const box = document.getElementById(NS + '-hot-chips');
+    if (!box) return;
+    box.innerHTML = '';
+    for (const t of (list || [])) box.appendChild(buildTagChip(t));
+  }
+
+  // 从详情页 HTML 解析「大家将 XX 标注为」区域的标签与使用人数
+  function parseSubjectHotTagsFromHtml(html) {
+    const Parser = window.DOMParser || DOMParser;
+    const doc = new Parser().parseFromString(html, 'text/html');
+    let links = [];
+
+    // 定位「大家将 … 标注为」标题所在的标签容器
+    const allEls = Array.from(doc.querySelectorAll('div, span, h3, h4, section'));
+    const hdr = allEls.find((el) => {
+      const txt = (el.textContent || '').trim();
+      return txt.indexOf('标注为') !== -1 && txt.length < 60;
+    });
+    if (hdr) {
+      let p = hdr;
+      for (let up = 0; up < 4 && p; up++) {
+        const as = p.querySelectorAll ? Array.from(p.querySelectorAll('a[href*="/tag/"]')) : [];
+        if (as.length >= 2) { links = as; break; }
+        p = p.parentElement;
+      }
+      if (!links.length) {
+        const scope = hdr.parentElement || hdr;
+        links = Array.from(scope.querySelectorAll('a[href*="/tag/"]'));
+      }
+    }
+    if (!links.length) {
+      links = Array.from(doc.querySelectorAll('.tag_list a[href*="/tag/"], .tags a[href*="/tag/"], a[href*="/tag/"]'));
+    }
+
+    const out = [];
+    const seen = new Set();
+    for (const a of links.slice(0, 30)) {
+      const p = parseTagLink(a);
+      if (!p || !isValidTagName(p.name)) continue;
+      if (isQuarterTag(p.name)) continue;
+      const low = p.name.toLowerCase();
+      if (seen.has(low)) continue;
+      seen.add(low);
+      out.push({ name: p.name, count: p.count || 1 });
+    }
+    return out;
+  }
+
+  async function fetchSubjectHotTags(id) {
+    const url = '/subject/' + encodeURIComponent(id);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 12000);
+      try {
+        const resp = await window.fetch(url, {
+          method: 'GET',
+          credentials: 'same-origin',
+          signal: ctrl.signal,
+          headers: { 'Accept': 'text/html,application/xhtml+xml' }
+        });
+        clearTimeout(timer);
+        if (resp.status === 429 || resp.status >= 500) {
+          await sleep(resp.status === 429 ? 4000 * attempt : 1500 * attempt);
+          continue;
+        }
+        if (!resp.ok) return [];
+        const html = await resp.text();
+        return parseSubjectHotTagsFromHtml(html);
+      } catch (_) {
+        clearTimeout(timer);
+        await sleep(1200 * attempt);
+      }
+    }
+    return [];
+  }
+
+  // 汇总当前热门统计并刷新第二行显示（排除已在「常用标签」里出现的标签）
+  function computeHotTagsFromAgg(aggMap) {
+    const arr = Array.from(aggMap.values()).filter((x) => !lastCommonTagSet.set.has(x.name.toLowerCase()));
+    arr.sort((a, b) => (b.totalUsers - a.totalUsers) || (b.itemCount - a.itemCount));
+    return arr.slice(0, 30).map((x) => x.name);
+  }
+
+  // 自动/手动收集当前本页显示的条目（如一页 24 个目录条目）的热门标签
+  function ensureHotTagsCollect(force) {
+    const hotBox = document.getElementById(NS + '-hot-chips');
+    if (!hotBox) return;
+    if (typeof window.fetch !== 'function') return;
+
+    // 先立即展示已有结果，避免空白闪烁
+    if (hotTagState.tags && hotTagState.tags.length) renderHotChips(hotTagState.tags);
+
+    let ids = collectPageItems().map((it) => String(it.id));
+    ids = Array.from(new Set(ids)).filter(Boolean).slice(0, 24);
+    if (!ids.length) {
+      const domIds = [];
+      document.querySelectorAll('#browserItemList a[href*="/subject/"], li a[href*="/subject/"]').forEach((a) => {
+        const m = (a.getAttribute('href') || '').match(/\/subject\/(\d+)/);
+        if (m && domIds.indexOf(m[1]) === -1) domIds.push(m[1]);
+      });
+      ids = domIds.slice(0, 24);
+    }
+    if (!ids.length) return;
+
+    const key = ids.join(',');
+    if (!force && hotTagState.cacheKey === key && hotTagState.tags.length > 0) {
+      renderHotChips(hotTagState.tags);
+      return;
+    }
+    if (hotTagState.running && hotTagState.cacheKey === key && !force) return;
+
+    const myToken = ++hotTagState.token;
+    hotTagState.running = true;
+    hotTagState.cacheKey = key;
+    hotTagState.tags = [];
+    renderHotChips([]);
+
+    const progressEl = () => document.getElementById(NS + '-hot-progress');
+    const aggMap = new Map();
+
+    (async () => {
+      for (let i = 0; i < ids.length; i++) {
+        if (myToken !== hotTagState.token) return;
+        // 批量写收藏运行时先让路，避免并发抢请求触发 429
+        while (runner.running && myToken === hotTagState.token) {
+          await sleep(1000);
+        }
+        if (myToken !== hotTagState.token) return;
+
+        const pEl = progressEl();
+        if (pEl) pEl.textContent = i + '/' + ids.length;
+
+        const tags = await fetchSubjectHotTags(ids[i]);
+        if (myToken !== hotTagState.token) return;
+
+        for (const t of tags) {
+          const low = t.name.toLowerCase();
+          const prev = aggMap.get(low);
+          if (prev) { prev.totalUsers += t.count; prev.itemCount += 1; }
+          else aggMap.set(low, { name: t.name, totalUsers: t.count, itemCount: 1 });
+        }
+        hotTagState.tags = computeHotTagsFromAgg(aggMap);
+        renderHotChips(hotTagState.tags);
+
+        if (i < ids.length - 1) await sleep(220);
+      }
+
+      if (myToken !== hotTagState.token) return;
+      hotTagState.running = false;
+      const pEl = progressEl();
+      if (pEl) pEl.textContent = '';
+    })().catch(() => {
+      if (myToken === hotTagState.token) hotTagState.running = false;
+    });
+  }
+
+  // 常用标签（第一行）：形式标签 -> 动画公司 -> 两个新番季度 -> 页面其它热门，最多 20 个；后接「热门标签」行
   function renderChips() {
     const box = document.getElementById(NS + '-chips');
     if (!box) return;
 
     const MAX_CHIPS = 20;
-    const map = new Map();
-
-    const nameFromHref = (a) => {
-      const href = a.getAttribute('href') || '';
-      const m = href.match(/\/tag\/([^?#]+)/);
-      if (!m) return '';
-      try { return decodeURIComponent(m[1]).trim(); } catch (_) { return m[1].trim(); }
-    };
-
-    document.querySelectorAll('a[href*="/tag/"], #userTagList a, .tagList a, .tag_list a').forEach((a) => {
-      let t = nameFromHref(a);
-      const raw = (a.textContent || '').trim();
-      if (!t) {
-        t = raw.replace(/[（(]\s*\d+\s*[)）]/g, ' ').trim();
-      }
-      if (!t || /\s/.test(t) || t.length > 30 || isQuarterTag(t)) return;
-
-      // 从标签名之外的剩余文本里提取人数作为热度（兼容 179剧场版 / 剧场版179 / 53 2026年7月 等排版）
-      let cnt = 1;
-      if (raw) {
-        const rest = raw.split(t).join(' ');
-        const m = rest.match(/(\d{1,6})/);
-        if (m) cnt = Math.max(1, parseInt(m[1], 10) || 1);
-      }
-      const low = t.toLowerCase();
-      const prev = map.get(low);
-      if (prev) prev.count += cnt;
-      else map.set(low, { name: t, count: cnt });
-    });
-
+    const map = collectPageTagMap();
     const all = Array.from(map.values()).sort((a, b) => b.count - a.count);
     const used = new Set();
     const result = [];
@@ -2363,13 +2670,11 @@
       result.push(name);
     };
 
-    // 1) 形式标签优先：剧场版、OVA、TV（页面里出现了才展示，忽略大小写取页面原名）
     for (const prefLow of ['剧场版', 'ova', 'tv', 'tv动画']) {
       const hit = all.find((x) => x.name.toLowerCase() === prefLow);
       if (hit) pushTag(hit.name);
     }
 
-    // 2) 动画制作公司标签（按热度降序，最多 8 个）
     let studioCount = 0;
     for (const item of all) {
       if (studioCount >= 8 || result.length >= MAX_CHIPS) break;
@@ -2379,17 +2684,14 @@
       }
     }
 
-    // 3) 新番季度标签：固定只放当前与下一两个季度（如 2027年1月、2026年10月）
     for (const q of getSeasonTagLabels()) pushTag(q);
 
-    // 4) 其余页面热门标签补足（仍排除一切季度标签），总量不超过 MAX_CHIPS
     for (const item of all) {
       if (result.length >= MAX_CHIPS) break;
       if (isQuarterTag(item.name)) continue;
       pushTag(item.name);
     }
 
-    // 页面完全没有标签数据时的少量兜底，避免空白
     if (result.length < 5) {
       for (const fallback of ['剧场版', 'OVA', 'TV', '补番计划']) {
         if (result.length >= 5) break;
@@ -2397,25 +2699,14 @@
       }
     }
 
+    lastCommonTagSet.set = new Set(result.map((x) => x.toLowerCase()));
+
     box.innerHTML = '';
-    for (const t of result) {
-      const chip = document.createElement('span');
-      chip.className = NS + '-chip';
-      chip.textContent = t;
-      chip.title = '点击加入标签「' + t + '」到输入框';
-      chip.addEventListener('click', () => {
-        const input = document.getElementById(NS + '-cfg-tags');
-        const modeSel = document.getElementById(NS + '-cfg-tagmode');
-        if (modeSel.value === 'none') modeSel.value = 'append';
-        const cur = parseTagInput(input.value);
-        if (!cur.some((x) => x.toLowerCase() === t.toLowerCase())) {
-          cur.push(t);
-          input.value = cur.join(' ');
-        }
-        input.dispatchEvent(new Event('input'));
-      });
-      box.appendChild(chip);
-    }
+    for (const t of result) box.appendChild(buildTagChip(t));
+
+    // 常用标签渲染后立即启动/刷新本页条目热门标签收集
+    if (hotTagState.tags.length) renderHotChips(hotTagState.tags);
+    ensureHotTagsCollect(false);
   }
 
   function renderSelectedList() {
