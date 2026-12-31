@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bangumi 目录批量一键整理（状态/标签/评分）
 // @namespace    https://bgm.tv/
-// @version      1.1.0
+// @version      1.2.0
 // @description  在目录/收藏列表上方工具条提供「一键整理已选项」：批量点选/勾选、一键看过/玩过/读过/听过、在看/在玩切换，支持追加/覆盖/移除标签、评分、短评，支持慢速串行与小并发加速两种模式。
 // @author       ListenToAether
 // @license      MIT
@@ -1808,7 +1808,7 @@
 
           <div class="${NS}-sec">
             <div class="${NS}-sec-title">
-              <span>一、一键修改收藏状态（对勾选的条目立即生效）</span>
+              <span>一、一键修改收藏状态</span>
               <label style="font-weight:normal;font-size:12px;cursor:pointer;color:#666;">
                 <input type="checkbox" id="${NS}-cfg-ignore"> 忽略下方其他参数，仅改状态
               </label>
@@ -1820,27 +1820,16 @@
               <button type="button" class="${NS}-st-btn s-hold" data-st="4">搁置</button>
               <button type="button" class="${NS}-st-btn s-drop" data-st="5">抛弃</button>
             </div>
-            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:7px;font-size:11px;color:#777;">
-              <span>按钮文案显示偏好：</span>
-              <select id="${NS}-cfg-verbpref" style="padding:2px 6px;font-size:11px;border-radius:4px;border:1px solid #ccc;">
-                <option value="auto">按各条目类型自动对应（动画/三次元=看，游戏=玩，书=读，音乐=听）</option>
-                <option value="看">统一用「看」字（想看/看过/在看）</option>
-                <option value="玩">统一用「玩」字（想玩/玩过/在玩）</option>
-                <option value="读">统一用「读」字（想读/读过/在读）</option>
-                <option value="听">统一用「听」字（想听/听过/在听）</option>
-              </select>
-              <span id="${NS}-verb-tip" class="${NS}-muted"></span>
-            </div>
           </div>
 
           <div class="${NS}-sec">
             <div class="${NS}-sec-title">
-              <span>二、标签等整理参数（默认「不修改」的项目会完整保留原值，不会清空）</span>
+              <span>二、标签等整理参数</span>
             </div>
             <div class="${NS}-form-row">
               <label class="${NS}-lbl" for="${NS}-cfg-tagmode">标签操作</label>
               <select id="${NS}-cfg-tagmode" style="width:180px;">
-                <option value="none">不修改标签（默认）</option>
+                <option value="none">不修改标签</option>
                 <option value="append">追加标签（保留原有标签）</option>
                 <option value="overwrite">覆盖标签（替换原有全部标签）</option>
                 <option value="remove">移除指定标签（从原标签中删去）</option>
@@ -1851,13 +1840,12 @@
               <label class="${NS}-lbl">常用标签</label>
               <div style="flex:1;">
                 <div class="${NS}-chips" id="${NS}-chips"></div>
-                <div class="${NS}-muted" style="margin-top:3px;">点击上方标签小圆片可快速加入输入框（已自动抓取页面右侧收藏标签）</div>
               </div>
             </div>
             <div class="${NS}-form-row">
               <label class="${NS}-lbl" for="${NS}-cfg-rating">评分</label>
               <select id="${NS}-cfg-rating" style="width:160px;">
-                <option value="keep">不修改评分（默认）</option>
+                <option value="keep">不修改评分</option>
                 <option value="10">10 分（满分）</option>
                 <option value="9">9 分</option>
                 <option value="8">8 分</option>
@@ -1872,7 +1860,7 @@
               </select>
               <label class="${NS}-lbl" for="${NS}-cfg-privacy" style="width:auto;margin-left:10px;">可见性</label>
               <select id="${NS}-cfg-privacy" style="width:150px;">
-                <option value="keep">不修改（默认）</option>
+                <option value="keep">不修改</option>
                 <option value="public">公开</option>
                 <option value="private">仅自己可见</option>
               </select>
@@ -1880,7 +1868,7 @@
             <div class="${NS}-form-row">
               <label class="${NS}-lbl" for="${NS}-cfg-commentmode">短评吐槽</label>
               <select id="${NS}-cfg-commentmode" style="width:140px;">
-                <option value="keep">不修改短评（默认）</option>
+                <option value="keep">不修改短评</option>
                 <option value="set">设置为自定义内容</option>
                 <option value="clear">清空短评</option>
               </select>
@@ -1891,8 +1879,7 @@
               <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px;">
                 <input type="checkbox" id="${NS}-cfg-skipuncollected"> 跳过未收藏的条目
               </label>
-              <span class="${NS}-muted">仅改标签等且条目未收藏时，默认标为：</span>
-              <select id="${NS}-cfg-defstatus" style="width:115px;font-size:12px;padding:2px 4px;">
+              <select id="${NS}-cfg-defstatus" style="width:115px;font-size:12px;padding:2px 4px;" title="条目未收藏时仅改标签等参数的默认收藏状态">
                 <option value="1">想X（想看/想玩…）</option>
                 <option value="2">X过（看过/玩过…）</option>
               </select>
@@ -1901,7 +1888,7 @@
 
           <div class="${NS}-sec">
             <div class="${NS}-sec-title">
-              <span>三、已勾选条目（与页面勾选实时同步）</span>
+              <span>三、已勾选条目</span>
               <span style="font-weight:normal;font-size:12px;">
                 <button type="button" class="${NS}-btn" id="${NS}-sel-invert" style="padding:2px 8px;font-size:11px;">反选本页</button>
                 <button type="button" class="${NS}-btn" id="${NS}-sel-clear" style="padding:2px 8px;font-size:11px;margin-left:4px;">清空勾选</button>
@@ -1918,22 +1905,19 @@
           <div class="${NS}-sec">
             <div class="${NS}-sec-title">
               <span>四、执行与进度</span>
-              <span class="${NS}-muted">先读取每条原有收藏再合并提交，保护原标签/短评</span>
             </div>
             <div class="${NS}-form-row" style="margin-bottom:6px;">
               <label class="${NS}-lbl" for="${NS}-cfg-execmode">执行模式</label>
-              <select id="${NS}-cfg-execmode" style="width:230px;">
-                <option value="serial">慢速串行（最安全，逐条执行）</option>
-                <option value="parallel">小并发加速（多路并行，快但有风控风险）</option>
+              <select id="${NS}-cfg-execmode" style="width:135px;">
+                <option value="serial">慢速串行</option>
+                <option value="parallel">小并发加速</option>
               </select>
               <label class="${NS}-lbl" for="${NS}-cfg-concurrency" style="margin-left:10px;">并发数</label>
               <input type="number" id="${NS}-cfg-concurrency" min="2" max="5" step="1" style="width:60px;" title="同时处理的条目数，建议 2–3，最大 5（并发越高越容易触发 Bangumi 限流 429）">
-              <span class="${NS}-muted" style="font-size:11px;">（建议 2–3，最大 5；串行模式不生效）</span>
             </div>
             <div class="${NS}-form-row">
               <label class="${NS}-lbl" for="${NS}-cfg-interval">请求间隔</label>
               <input type="number" id="${NS}-cfg-interval" min="150" max="10000" step="50" style="width:90px;"> ms
-              <span class="${NS}-muted" style="font-size:11px;">（串行：每条之间的间隔；并发：每条通道完成一条后的间隔）</span>
               <label style="display:inline-flex;align-items:center;gap:4px;margin-left:8px;cursor:pointer;font-size:12px;">
                 <input type="checkbox" id="${NS}-cfg-progress"> 标为已看/玩过/读过时补完章节进度
               </label>
@@ -1994,8 +1978,6 @@
     const concEl = $(NS + '-cfg-concurrency');
     if (concEl) concEl.value = String(Math.max(2, Math.min(5, Math.round(Number(settings.concurrency) || 3))));
     syncExecModeUI();
-    const verbEl = $(NS + '-cfg-verbpref');
-    if (verbEl) verbEl.value = settings.verbPref || 'auto';
     const progEl = $(NS + '-cfg-progress');
     if (progEl) progEl.checked = !!settings.progressComplete;
     const tagsEl = $(NS + '-cfg-tags');
@@ -2046,12 +2028,6 @@
       };
       document.addEventListener('mousemove', onMove);
       document.addEventListener('mouseup', onUp);
-    });
-
-    $('cfg-verbpref').addEventListener('change', (e) => {
-      settings.verbPref = e.target.value;
-      saveSettings();
-      updateStatusButtonsText();
     });
 
     $('cfg-interval').addEventListener('change', (e) => {
@@ -2302,41 +2278,131 @@
           subHtml = '按类型对应：' + verbs.join(' / ');
         }
       }
-      btn.innerHTML = `${labelHtml}<small>${subHtml}</small>`;
+      btn.innerHTML = labelHtml;
       btn.title = `对当前勾选的 ${selectedMap.size} 个条目批量设为「${statusLabel(st, 2, pref === 'auto' ? '' : pref) || statusLabel(st, 2, '看')}」等状态（未在下方选择修改的标签、评分、短评均保留原值）`;
     });
   }
 
+  // 常见动画制作公司标签识别（规范化去空格/点/横线后精确匹配，避免误伤普通标签）
+  function isStudioTag(name) {
+    const norm = String(name || '').toLowerCase().replace(/[\s.\-_&'’]/g, '');
+    if (!norm) return false;
+    const studios = [
+      'sunrise', '日升', '京都动画', '京阿尼', 'kyotoanimation', 'a1pictures', 'a1picture',
+      'mappa', 'madhouse', 'productionig', 'bones', 'cloverworks', 'witstudio', 'studiopierrot', 'pierrot',
+      'shaft', 'jcstaff', '吉卜力', 'スタジオジブリ', 'gainax', 'ufotable', 'paworks', 'studio五组',
+      '动画工房', 'lidenfilms', 'actas', 'satelight', 'davidproduction', 'aic', 'silverlink',
+      'c2c', 'synergysp', 'trigger', 'gohands', 'emtsquared', 'passione', 'tnk', 'asread', 'studiodeen',
+      '東映アニメーション', '东映动画', '东映アニメーション', 'studiobind', 'studiovoln', 'studio3hz',
+      'tmsentertainment', 'gallop', 'khara', 'comixwavefilms', 'graphinica', 'studiomassa', 'studiochizu'
+    ];
+    return studios.indexOf(norm) !== -1;
+  }
+
+  // 新番季度标签：返回 [下一季度, 当前季度]，按 1/4/7/10 月四季循环；如 2026年12月 -> ['2027年1月', '2026年10月']
+  function getSeasonTagLabels() {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = now.getMonth() + 1;
+    const qm = m <= 3 ? 1 : m <= 6 ? 4 : m <= 9 ? 7 : 10;
+    let ny = y;
+    let nm = qm + 3;
+    if (nm > 12) { nm = 1; ny = y + 1; }
+    return [ny + '年' + nm + '月', y + '年' + qm + '月'];
+  }
+
+  function isQuarterTag(name) {
+    return /^\d{4}年\d{1,2}月$/.test(String(name || '').trim());
+  }
+
+  // 常用标签：汇总当前页面各目录/标签云出现的标签并按热度合并计数；
+  // 优先「剧场版 / OVA / TV」等形式标签、动画制作公司标签、当前与下一新番季度标签，其余热门标签少量补足；
+  // 标签文字只显示纯标签名（不带人数数字，如 21A-1Pictures 显示为 A-1Pictures），总数最多 20 个。
   function renderChips() {
     const box = document.getElementById(NS + '-chips');
     if (!box) return;
-    // 收集页面 #userTagList 中的个人常用标签
-    const tags = [];
-    const seen = new Set();
-    document.querySelectorAll('#userTagList a, .tagList a, .tag_list a').forEach((a) => {
-      const t = (a.textContent || '').replace(/\s*\d+\s*$/, '').trim();
-      const low = t.toLowerCase();
-      if (t && !/\s/.test(t) && t.length <= 30 && !seen.has(low) && tags.length < 36) {
-        seen.add(low);
-        tags.push(t);
+
+    const MAX_CHIPS = 20;
+    const map = new Map();
+
+    const nameFromHref = (a) => {
+      const href = a.getAttribute('href') || '';
+      const m = href.match(/\/tag\/([^?#]+)/);
+      if (!m) return '';
+      try { return decodeURIComponent(m[1]).trim(); } catch (_) { return m[1].trim(); }
+    };
+
+    document.querySelectorAll('a[href*="/tag/"], #userTagList a, .tagList a, .tag_list a').forEach((a) => {
+      let t = nameFromHref(a);
+      const raw = (a.textContent || '').trim();
+      if (!t) {
+        t = raw.replace(/[（(]\s*\d+\s*[)）]/g, ' ').trim();
       }
+      if (!t || /\s/.test(t) || t.length > 30 || isQuarterTag(t)) return;
+
+      // 从标签名之外的剩余文本里提取人数作为热度（兼容 179剧场版 / 剧场版179 / 53 2026年7月 等排版）
+      let cnt = 1;
+      if (raw) {
+        const rest = raw.split(t).join(' ');
+        const m = rest.match(/(\d{1,6})/);
+        if (m) cnt = Math.max(1, parseInt(m[1], 10) || 1);
+      }
+      const low = t.toLowerCase();
+      const prev = map.get(low);
+      if (prev) prev.count += cnt;
+      else map.set(low, { name: t, count: cnt });
     });
-    // 默认推荐几个常用整理标签放在前面（若页面已有标签则不重复）
-    const presets = ['补番计划', '待整理', '二刷', '重温', '已通关', '白金神作'];
-    for (const p of presets) {
-      const low = p.toLowerCase();
-      if (!seen.has(low) && tags.length < 36) {
-        seen.add(low);
-        tags.unshift(p);
+
+    const all = Array.from(map.values()).sort((a, b) => b.count - a.count);
+    const used = new Set();
+    const result = [];
+    const pushTag = (name) => {
+      const low = String(name).toLowerCase();
+      if (used.has(low) || result.length >= MAX_CHIPS) return;
+      used.add(low);
+      result.push(name);
+    };
+
+    // 1) 形式标签优先：剧场版、OVA、TV（页面里出现了才展示，忽略大小写取页面原名）
+    for (const prefLow of ['剧场版', 'ova', 'tv', 'tv动画']) {
+      const hit = all.find((x) => x.name.toLowerCase() === prefLow);
+      if (hit) pushTag(hit.name);
+    }
+
+    // 2) 动画制作公司标签（按热度降序，最多 8 个）
+    let studioCount = 0;
+    for (const item of all) {
+      if (studioCount >= 8 || result.length >= MAX_CHIPS) break;
+      if (!used.has(item.name.toLowerCase()) && isStudioTag(item.name)) {
+        pushTag(item.name);
+        studioCount++;
+      }
+    }
+
+    // 3) 新番季度标签：固定只放当前与下一两个季度（如 2027年1月、2026年10月）
+    for (const q of getSeasonTagLabels()) pushTag(q);
+
+    // 4) 其余页面热门标签补足（仍排除一切季度标签），总量不超过 MAX_CHIPS
+    for (const item of all) {
+      if (result.length >= MAX_CHIPS) break;
+      if (isQuarterTag(item.name)) continue;
+      pushTag(item.name);
+    }
+
+    // 页面完全没有标签数据时的少量兜底，避免空白
+    if (result.length < 5) {
+      for (const fallback of ['剧场版', 'OVA', 'TV', '补番计划']) {
+        if (result.length >= 5) break;
+        pushTag(fallback);
       }
     }
 
     box.innerHTML = '';
-    for (const t of tags) {
+    for (const t of result) {
       const chip = document.createElement('span');
       chip.className = NS + '-chip';
-      chip.textContent = '+ ' + t;
-      chip.title = '点击加入标签输入框';
+      chip.textContent = t;
+      chip.title = '点击加入标签「' + t + '」到输入框';
       chip.addEventListener('click', () => {
         const input = document.getElementById(NS + '-cfg-tags');
         const modeSel = document.getElementById(NS + '-cfg-tagmode');
@@ -2364,13 +2430,13 @@
     const show = all.slice(0, panelState.listRenderLimit);
     const frag = document.createDocumentFragment();
     if (!all.length) {
-      const empty = document.createElement('div');
-      empty.style.cssText = 'padding:14px;text-align:center;color:#999;font-size:12px;';
-      empty.textContent = selectedMap.size === 0
-        ? '尚未勾选条目。可最小化面板在页面上直接勾选，或使用上方「加选本页全部可见」。注：仅支持动画/游戏/书籍/音乐/三次元条目（/subject/），纯角色、人物、章节、话题关联不参与收藏状态与收藏标签。'
-        : '没有符合搜索词的已选条目。';
       box.innerHTML = '';
-      box.appendChild(empty);
+      if (selectedMap.size !== 0) {
+        const empty = document.createElement('div');
+        empty.style.cssText = 'padding:14px;text-align:center;color:#999;font-size:12px;';
+        empty.textContent = '没有符合搜索词的已选条目。';
+        box.appendChild(empty);
+      }
     } else {
       for (const it of show) {
         const row = document.createElement('div');
