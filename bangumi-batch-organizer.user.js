@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bangumi 目录批量一键整理（状态/标签/评分）
 // @namespace    https://bgm.tv/
-// @version      1.2.4
+// @version      1.2.8
 // @description  在目录/收藏列表上方工具条提供「一键整理已选项」：批量点选/勾选、一键看过/玩过/读过/听过、在看/在玩切换，支持追加/覆盖/移除标签、评分、短评，支持慢速串行与小并发加速两种模式。
 // @author       ListenToAether
 // @license      MIT
@@ -331,6 +331,11 @@
   // Shift 连选锚点（DOM 顺序索引）
   let lastClickedDomIndex = -1;
 
+  // 跨页全选状态（「全选全部」时后台抓取其他分页）
+  const SELECT_ALL_CACHE_PREFIX = 'bgmBatchOrganizer.selectAllPages.v1:';
+  const SELECT_ALL_CACHE_TTL = 30 * 60 * 1000;
+  const selectAllState = { token: 0, running: false, done: 0, total: 0, controllers: new Set(), cache: null };
+
   // 批量执行状态
   const runner = {
     running: false,
@@ -411,7 +416,7 @@
 
       /* 页面条目上的勾选框与批量点击提示 */
       .${NS}-check-label {
-        display: inline-flex !important;
+        display: inline-flex;
         align-items: center;
         justify-content: center;
         margin-right: 6px;
@@ -421,6 +426,7 @@
         position: relative;
         z-index: 3;
       }
+      .${NS}-check-label.${NS}-check-label-hidden { display: none !important; }
       .${NS}-check-label input[type="checkbox"].${NS}-check {
         width: 15px !important;
         height: 15px !important;
@@ -443,6 +449,7 @@
         outline-offset: -2px;
         cursor: pointer;
       }
+      body.${NS}-click-mode li[id^="item_"] { cursor: pointer; }
       .${NS}-result-badge {
         display: inline-block;
         font-size: 11px;
@@ -904,6 +911,20 @@
     if (tbCount) tbCount.textContent = String(selectedMap.size);
     const tbPageCount = document.getElementById(NS + '-tb-page-count');
     if (tbPageCount) tbPageCount.textContent = String(pageItemsMap.size);
+    const tbProg = document.getElementById(NS + '-tb-page-progress');
+    if (tbProg && selectAllState.running) {
+      tbProg.textContent = `正在获取其他页 ${selectAllState.done}/${selectAllState.total}`;
+    }
+    const selAllBtn = document.getElementById(NS + '-tb-sel-all');
+    if (selAllBtn) {
+      if (selectAllState.running) {
+        selAllBtn.textContent = '取消获取';
+        selAllBtn.title = '正在获取其他页，点击取消获取（已选条目保留）';
+      } else {
+        selAllBtn.textContent = '全选全部';
+        selAllBtn.title = '全选当前页，并获取其他分页的全部条目';
+      }
+    }
   }
 
   /* ========================= 工具条（列表上方批量选择栏） ========================= */
@@ -919,7 +940,7 @@
         <label style="display:inline-flex;align-items:center;gap:3px;cursor:pointer;margin:0;" title="开启后在每个条目标题旁显示勾选框">
           <input type="checkbox" id="${NS}-tb-cb-enabled"> 显示勾选框
         </label>
-        <label style="display:inline-flex;align-items:center;gap:3px;cursor:pointer;margin:0;" title="开启后直接点击条目卡片空白区域即可勾选/取消（点链接文字仍会跳转；任何时候按住 Alt+点击条目任意位置都只勾选不跳转）">
+        <label style="display:inline-flex;align-items:center;gap:3px;cursor:pointer;margin:0;" title="开启后点击条目卡片的空白或信息文字区域即可勾选/取消；封面图片、标题等链接仍正常跳转（需同时开启「显示勾选框」）">
           <input type="checkbox" id="${NS}-tb-click-mode"> 点卡片勾选
         </label>
         <button type="button" id="${NS}-tb-sel-vis">全选本屏</button>
@@ -938,6 +959,7 @@
         <button type="button" id="${NS}-tb-kw-add" title="追加勾选标题包含关键词的条目">加选匹配</button>
         <button type="button" id="${NS}-tb-kw-only" title="只勾选标题包含关键词的条目（清除其他勾选）">仅选匹配</button>
         <span style="flex:1"></span>
+        <span id="${NS}-tb-page-progress" style="font-size:11px;color:#888;white-space:nowrap;"></span>
         <span>已选 <b id="${NS}-tb-count" style="color:#e06388;">0</b> / 本页 <b id="${NS}-tb-page-count">0</b></span>
         <button type="button" class="${NS}-primary-tool" id="${NS}-tb-open">一键整理已选项</button>
       `;
@@ -989,13 +1011,11 @@
     });
 
     $(NS + '-tb-sel-all').addEventListener('click', () => {
-      for (const item of collectPageItems()) {
-        selectedMap.set(item.id, item);
-      }
-      syncAllSelectionUI();
+      selectAllAcrossPages();
     });
 
     $(NS + '-tb-inv').addEventListener('click', () => {
+      cancelCrossPageSelectAll();
       for (const item of collectPageItems()) {
         if (selectedMap.has(item.id)) selectedMap.delete(item.id);
         else selectedMap.set(item.id, item);
@@ -1004,6 +1024,7 @@
     });
 
     $(NS + '-tb-clear').addEventListener('click', () => {
+      cancelCrossPageSelectAll();
       selectedMap.clear();
       syncAllSelectionUI();
     });
@@ -1031,6 +1052,7 @@
       toast(`关键词加选 ${matched.length} 项，当前共选中 ${selectedMap.size} 项`);
     });
     $(NS + '-tb-kw-only').addEventListener('click', () => {
+      cancelCrossPageSelectAll();
       const matched = getKwMatches();
       selectedMap.clear();
       for (const it of matched) selectedMap.set(it.id, it);
@@ -1080,7 +1102,7 @@
         if (!settings.checkboxesEnabled && !force) continue;
         label = document.createElement('label');
         label.className = NS + '-check-label';
-        label.title = '勾选后可批量整理（Shift+点击连选；Alt+点击条目任意处也可勾选）';
+        label.title = '勾选后可批量整理（Shift+点击复选框可连选）';
         const cb = document.createElement('input');
         cb.type = 'checkbox';
         cb.className = NS + '-check';
@@ -1103,9 +1125,9 @@
           inner.insertBefore(label, inner.firstChild);
           label.style.marginBottom = '2px';
         }
-        label.style.display = settings.checkboxesEnabled ? '' : 'none';
+        label.classList.toggle(NS + '-check-label-hidden', !settings.checkboxesEnabled);
       } else {
-        label.style.display = settings.checkboxesEnabled ? '' : 'none';
+        label.classList.toggle(NS + '-check-label-hidden', !settings.checkboxesEnabled);
       }
 
       const cb = label.querySelector('input');
@@ -1155,10 +1177,322 @@
     if (panelState.open) renderSelectedList();
   }
 
-  // 支持 Alt+点击条目任意位置勾选 或 开启「点卡片勾选」后点击非链接区域勾选
+  // ========================= 跨页全选（全选全部：当前页即时选中 + 后台获取其他分页） =========================
+
+  function cancelCrossPageSelectAll() {
+    selectAllState.token++;
+    for (const ctrl of Array.from(selectAllState.controllers)) {
+      try { ctrl.abort(); } catch (_) {}
+    }
+    selectAllState.controllers.clear();
+    selectAllState.running = false;
+    selectAllState.done = 0;
+    selectAllState.total = 0;
+    const prog = document.getElementById(NS + '-tb-page-progress');
+    if (prog) prog.textContent = '';
+    updateEntryBadge();
+  }
+
+  // 解析当前页面分页信息：总页数、当前页、各页码链接（优先页面真实链接，缺省用 ?page=N 生成）
+  function getCrossPageInfo() {
+    const curUrl = new URL(location.href);
+    const curParam = Number(curUrl.searchParams.get('page'));
+    let currentPage = curParam > 0 ? Math.floor(curParam) : 1;
+    let totalPages = 1;
+    const pageLinks = new Map();
+
+    document.querySelectorAll('a[href]').forEach((a) => {
+      if (a.closest && a.closest('#' + NS + '-panel-root')) return;
+      const href = a.getAttribute('href') || '';
+      if (!href || href.indexOf('javascript:') === 0 || href === '#') return;
+      const m = href.match(/[?&]page=(\d+)/) || href.match(/\/page\/(\d+)/);
+      if (!m) return;
+      const n = parseInt(m[1], 10);
+      if (!n || n < 1 || n > 10000) return;
+      let resolved;
+      try { resolved = new URL(href, location.href); } catch (_) { return; }
+      if (resolved.origin !== location.origin) return;
+      if (!pageLinks.has(n)) pageLinks.set(n, resolved.href);
+      if (n > totalPages) totalPages = n;
+    });
+
+    document.querySelectorAll('.p_edge, #multipage, .page_inner').forEach((el) => {
+      if (el.closest && el.closest('#' + NS + '-panel-root')) return;
+      const txt = (el.textContent || '').trim();
+      let m = txt.match(/\(\s*(\d+)\s*\/\s*(\d+)\s*\)/);
+      if (!m && el.classList && el.classList.contains('p_edge')) m = txt.match(/(\d+)\s*\/\s*(\d+)/);
+      if (!m) return;
+      const c = parseInt(m[1], 10);
+      const t = parseInt(m[2], 10);
+      if (t > totalPages) totalPages = t;
+      if (!(curParam > 0) && c > 0) currentPage = c;
+    });
+
+    if (currentPage > totalPages) totalPages = currentPage;
+    if (!isFinite(totalPages) || totalPages < 1) totalPages = 1;
+    if (totalPages > 1000) totalPages = 1000;
+    return { currentPage, totalPages, pageLinks, curUrl };
+  }
+
+  function buildCrossPageUrl(pageNo, info) {
+    if (info.pageLinks && info.pageLinks.has(pageNo)) return info.pageLinks.get(pageNo);
+    try {
+      const u = new URL(info.curUrl.href);
+      u.searchParams.set('page', String(pageNo));
+      u.hash = '';
+      return u.href;
+    } catch (_) { return ''; }
+  }
+
+  // 从其他分页 HTML 中解析条目（与当前页使用相同的条目提取规则）
+  function extractItemsFromPageHtml(html, fallbackType) {
+    try {
+      const Parser = window.DOMParser || DOMParser;
+      const doc = new Parser().parseFromString(html, 'text/html');
+      const els = getItemElements(doc);
+      const out = [];
+      const seen = new Set();
+      for (const el of els) {
+        const it = extractItem(el, fallbackType);
+        if (it && !seen.has(it.id)) {
+          seen.add(it.id);
+          out.push(it);
+        }
+      }
+      return out;
+    } catch (_) { return []; }
+  }
+
+  async function fetchOtherPageHtml(url, token) {
+    if (!url || typeof window.fetch !== 'function') return null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      if (token !== selectAllState.token) return null;
+      const ctrl = new AbortController();
+      selectAllState.controllers.add(ctrl);
+      const timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 12000);
+      try {
+        const resp = await window.fetch(url, {
+          method: 'GET',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          signal: ctrl.signal,
+          headers: { 'Accept': 'text/html,application/xhtml+xml' }
+        });
+        clearTimeout(timer);
+        if (resp.status === 429 || resp.status >= 500) {
+          if (attempt < 2) await sleep(1200 * attempt);
+          continue;
+        }
+        if (!resp.ok) return null;
+        return await resp.text();
+      } catch (_) {
+        clearTimeout(timer);
+        if (token !== selectAllState.token) return null;
+        if (attempt < 2) await sleep(600);
+      } finally {
+        clearTimeout(timer);
+        selectAllState.controllers.delete(ctrl);
+      }
+    }
+    return null;
+  }
+
+  // 跨页全选缓存：按列表页（去掉 page 参数）缓存全部页的精简条目（id/标题/类型），内存 + sessionStorage，30 分钟有效
+  function getSelectAllCacheKey() {
+    try {
+      const u = new URL(location.href);
+      u.searchParams.delete('page');
+      u.hash = '';
+      const qs = u.searchParams.toString();
+      return SELECT_ALL_CACHE_PREFIX + u.pathname + (qs ? '?' + qs : '');
+    } catch (_) { return ''; }
+  }
+
+  function readSelectAllCacheRows(key, totalPages) {
+    if (!key || !totalPages) return null;
+    const now = Date.now();
+    const mem = selectAllState.cache;
+    if (mem && mem.key === key && mem.totalPages === totalPages && Array.isArray(mem.rows) && (now - mem.ts) <= SELECT_ALL_CACHE_TTL) {
+      return mem.rows;
+    }
+    try {
+      if (!window.sessionStorage) return null;
+      const raw = sessionStorage.getItem(key);
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      if (!obj || !Array.isArray(obj.rows) || !obj.ts) return null;
+      if ((now - obj.ts) > SELECT_ALL_CACHE_TTL) return null;
+      if (obj.totalPages !== totalPages) return null;
+      selectAllState.cache = { key: key, ts: obj.ts, totalPages: totalPages, rows: obj.rows };
+      return obj.rows;
+    } catch (_) { return null; }
+  }
+
+  function cachedRowsToItems(rows) {
+    const out = [];
+    for (const row of rows || []) {
+      if (!Array.isArray(row) || !row[0]) continue;
+      const id = String(row[0]);
+      if (!/^\d+$/.test(id)) continue;
+      const type = row[2];
+      out.push({
+        id: id,
+        title: String(row[1] || ('条目 #' + id)),
+        href: '/subject/' + id,
+        typeId: (type === '' || type == null) ? null : Number(type),
+        el: null,
+        relatedId: ''
+      });
+    }
+    return out;
+  }
+
+  function writeSelectAllCache(key, totalPages, collectedMap) {
+    if (!key || !totalPages || !collectedMap || !collectedMap.size) return;
+    const rows = [];
+    for (const it of collectedMap.values()) {
+      if (!it || !it.id || !/^\d+$/.test(String(it.id))) continue;
+      rows.push([String(it.id), String(it.title || ''), (it.typeId == null ? '' : Number(it.typeId))]);
+    }
+    if (!rows.length) return;
+    const payload = { ts: Date.now(), totalPages: totalPages, rows: rows };
+    selectAllState.cache = { key: key, ts: payload.ts, totalPages: totalPages, rows: rows };
+    try {
+      if (window.sessionStorage) sessionStorage.setItem(key, JSON.stringify(payload));
+    } catch (_) { /* 配额满等失败时仍保留内存缓存 */ }
+  }
+
+  // 「全选全部」：立即全选当前页；若存在其他分页，2 路小并发后台获取并逐页追加，工具栏显示小字进度
+  async function selectAllAcrossPages() {
+    if (selectAllState.running) {
+      // 获取中再次点击：取消当前后台获取（保留已选条目）；再点一次即重新获取
+      cancelCrossPageSelectAll();
+      toast('已取消获取其他页（已选条目保留），再次点击「全选全部」可重新获取', 3200);
+      return;
+    }
+
+    // 当前页先立即全选（无延迟）
+    const currentItems = collectPageItems();
+    const collected = new Map();
+    for (const item of currentItems) {
+      selectedMap.set(item.id, item);
+      collected.set(item.id, item);
+    }
+    syncAllSelectionUI();
+
+    const info = getCrossPageInfo();
+    const totalPages = info.totalPages;
+    if (totalPages <= 1) return;
+
+    // 已抓取完成过且缓存有效：直接合并全部分页缓存，不再重新请求（清空勾选后再次点「全选全部」立即全选）
+    const cacheKey = getSelectAllCacheKey();
+    const cachedRows = readSelectAllCacheRows(cacheKey, totalPages);
+    if (cachedRows && cachedRows.length) {
+      const cachedIds = new Set(cachedRows.map((r) => (Array.isArray(r) ? String(r[0]) : '')).filter(Boolean));
+      const coversCurrentPage = currentItems.length > 0 && currentItems.every((it) => cachedIds.has(String(it.id)));
+      if (coversCurrentPage) {
+        for (const it of cachedRowsToItems(cachedRows)) {
+          if (!selectedMap.has(it.id)) selectedMap.set(it.id, it);
+        }
+        syncAllSelectionUI();
+        const totalSelectedCached = selectedMap.size;
+        toast(`已直接使用缓存选中全部页：共已选 ${totalSelectedCached} 项`, 3200);
+        addLog(`跨页全选（缓存）：已选 ${totalSelectedCached} 项（本页 ${pageItemsMap.size} 项）`, 'info');
+        return;
+      }
+    }
+
+    const otherPages = [];
+    for (let p = 1; p <= totalPages; p++) {
+      if (p !== info.currentPage) otherPages.push(p);
+    }
+    if (!otherPages.length) return;
+    if (typeof window.fetch !== 'function') {
+      toast('当前浏览器环境不支持获取其他分页，仅已全选本页', 3200);
+      return;
+    }
+
+    const token = ++selectAllState.token;
+    selectAllState.controllers.clear();
+    selectAllState.running = true;
+    selectAllState.done = 0;
+    selectAllState.total = totalPages;
+    const setProgress = () => {
+      if (token !== selectAllState.token) return;
+      const el = document.getElementById(NS + '-tb-page-progress');
+      if (el) el.textContent = `正在获取其他页 ${selectAllState.done}/${totalPages}`;
+    };
+    setProgress();
+    updateEntryBadge();
+
+    const fallbackType = getPageDefaultTypeId();
+    let failedPages = 0;
+    let nextIdx = 0;
+    const worker = async () => {
+      while (true) {
+        if (token !== selectAllState.token) return;
+        const idx = nextIdx++;
+        if (idx >= otherPages.length) return;
+        const pageNo = otherPages[idx];
+        const url = buildCrossPageUrl(pageNo, info);
+        const html = await fetchOtherPageHtml(url, token);
+        if (token !== selectAllState.token) return;
+        if (!html) {
+          failedPages++;
+        } else {
+          const items = extractItemsFromPageHtml(html, fallbackType);
+          for (const it of items) {
+            if (token !== selectAllState.token) return;
+            if (!selectedMap.has(it.id)) selectedMap.set(it.id, it);
+            if (!collected.has(it.id)) collected.set(it.id, it);
+          }
+          if (!items.length) failedPages++;
+        }
+        selectAllState.done++;
+        syncAllSelectionUI();
+        setProgress();
+        if (idx < otherPages.length - 1) await sleep(120);
+      }
+    };
+
+    try {
+      const workers = [];
+      const workerCount = Math.min(2, otherPages.length);
+      for (let k = 0; k < workerCount; k++) workers.push(worker());
+      await Promise.all(workers);
+    } catch (_) {
+      failedPages++;
+    }
+
+    if (token !== selectAllState.token) return; // 已被清空/反选等操作取消
+    selectAllState.running = false;
+    updateEntryBadge();
+    const pEl = document.getElementById(NS + '-tb-page-progress');
+    if (pEl) {
+      if (failedPages) {
+        pEl.textContent = `其他页获取完成（${failedPages} 页失败）`;
+        setTimeout(() => {
+          if (token === selectAllState.token) {
+            const el = document.getElementById(NS + '-tb-page-progress');
+            if (el) el.textContent = '';
+          }
+        }, 3000);
+      } else {
+        pEl.textContent = '';
+        writeSelectAllCache(cacheKey, totalPages, collected);
+      }
+    }
+    const totalSelected = selectedMap.size;
+    addLog(`跨页全选完成：已选 ${totalSelected} 项（本页 ${pageItemsMap.size} 项）`, 'info');
+    toast(`跨页全选完成：共已选 ${totalSelected} 项`, 3200);
+  }
+
+  let clickDelegationBound = false;
+
+  // 开启「点卡片勾选」后：点击条目卡片的非链接区域（空白/信息文字）即可勾选/取消；封面、标题等链接仍正常跳转，无需快捷键
   function installPageClickDelegation() {
-    if (document.body.dataset[NS + 'ClickBound']) return;
-    document.body.dataset[NS + 'ClickBound'] = '1';
+    if (clickDelegationBound) return;
+    clickDelegationBound = true;
 
     document.addEventListener('click', (e) => {
       if (!settings.checkboxesEnabled) return;
@@ -1171,14 +1505,9 @@
       // 排除非本列表区域的卡片（如右栏推荐）
       if (itemEl.closest('#columnSubjectBrowserB, .SidePanel, #headerNeue2')) return;
 
-      const isAlt = e.altKey;
-      const isCardMode = settings.clickCardMode;
-      if (!isAlt && !isCardMode) return;
-
-      // 卡片模式下：点击链接或按钮不拦截（仍正常跳转），除非按住 Alt
-      if (isCardMode && !isAlt) {
-        if (e.target.closest('a, button, input, select, textarea, .thickbox')) return;
-      }
+      if (!settings.clickCardMode) return;
+      // 封面、标题等链接与按钮/输入框等交互控件保持正常跳转或操作；只拦截卡片非链接区域用于勾选
+      if (e.target.closest('a, button, input, select, textarea, .thickbox')) return;
 
       e.preventDefault();
       e.stopPropagation();
@@ -1193,7 +1522,7 @@
       if (!sid) return;
 
       const nextChecked = !selectedMap.has(sid);
-      handleCheckToggle(sid, domIndex, nextChecked, e.shiftKey);
+      handleCheckToggle(sid, domIndex, nextChecked, false);
     }, true);
   }
 
@@ -2197,6 +2526,7 @@
     });
 
     $('sel-invert').addEventListener('click', () => {
+      cancelCrossPageSelectAll();
       for (const item of collectPageItems()) {
         if (selectedMap.has(item.id)) selectedMap.delete(item.id);
         else selectedMap.set(item.id, item);
@@ -2204,6 +2534,7 @@
       syncAllSelectionUI();
     });
     $('sel-clear').addEventListener('click', () => {
+      cancelCrossPageSelectAll();
       selectedMap.clear();
       syncAllSelectionUI();
     });
@@ -2248,6 +2579,10 @@
   function triggerBatch(partial, customItems, skipConfirm) {
     if (runner.running) {
       toast('已有批量任务正在运行，请先等待完成或点击停止');
+      return;
+    }
+    if (selectAllState.running) {
+      toast(`正在获取其他页 ${selectAllState.done}/${selectAllState.total}，请等跨页全选完成后再执行`, 3200);
       return;
     }
     const ui = collectUiParams();
