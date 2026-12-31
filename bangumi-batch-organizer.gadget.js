@@ -1,4 +1,4 @@
-// Bangumi 目录批量一键整理（状态/标签/评分） v1.2.3
+// Bangumi 目录批量一键整理（状态/标签/评分） v1.2.4
 // 超合金组件版：在 bgm.tv/dev/app 新建组件（选「组件」类型，无需勾选跨域），将本文件全部内容粘贴到脚本框并启用。
 // 作用页面：目录页 /index/* 与收藏列表页 /(anime|book|music|game|real)/list/*
 
@@ -14,6 +14,7 @@
 
   const NS = 'bgm-bo';
   const STORE_KEY = 'bgmBatchOrganizer.settings.v1';
+  const TAGS_DISPLAY_ROWS = 4; // 常用标签 / 我的标签区最多显示的行数
 
   // Bangumi 收藏状态：1=想 2=已完成 3=进行中 4=搁置 5=抛弃
   const STATUS = {
@@ -603,8 +604,15 @@
         box-sizing: border-box;
       }
       .${NS}-grow { flex: 1; min-width: 120px; }
-      .${NS}-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; max-height: 114px; overflow: hidden; }
+      .${NS}-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; max-height: ${TAGS_DISPLAY_ROWS * 22 + (TAGS_DISPLAY_ROWS - 1) * 5}px; overflow: hidden; }
       .${NS}-chip {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        height: 22px;
+        line-height: 1;
+        white-space: nowrap;
+        box-sizing: border-box;
         font-size: 11px;
         padding: 1px 8px;
         border-radius: 10px;
@@ -1225,12 +1233,18 @@
             }
           }
           attempt++;
-          if (attempt > maxRetries) throw lastErr;
+          if (attempt > maxRetries) {
+            lastErr.noRetry = true;
+            throw lastErr;
+          }
           await sleepInterruptible(1800 * attempt + extraDelay);
           continue;
         }
         if (!resp.ok) {
-          throw new Error('HTTP ' + resp.status);
+          // 4xx（除 429 外）通常不是临时性错误（如 401/403/404），不重试
+          const httpErr = new Error('HTTP ' + resp.status);
+          httpErr.noRetry = true;
+          throw httpErr;
         }
         return resp;
       } catch (err) {
@@ -1241,6 +1255,7 @@
           e.abortedByUser = true;
           throw e;
         }
+        if (err && err.noRetry) throw err;
         lastErr = err.name === 'AbortError' ? new Error('请求超时（' + Math.round(timeoutMs / 1000) + '秒）') : err;
         attempt++;
         if (attempt > maxRetries) throw lastErr;
@@ -1257,7 +1272,8 @@
     const tagMode = cfg.ignoreParams ? 'none' : cfg.tagMode;
     const hasTagOp = tagMode && tagMode !== 'none' && (tagMode === 'overwrite' || String(cfg.tagsText || '').trim() !== '');
     const hasRatingOp = !cfg.ignoreParams && cfg.rating !== 'keep' && cfg.rating !== '' && cfg.rating != null;
-    const hasCommentOp = !cfg.ignoreParams && cfg.commentMode && cfg.commentMode !== 'keep';
+    const hasCommentOp = !cfg.ignoreParams && cfg.commentMode && cfg.commentMode !== 'keep' &&
+      !(cfg.commentMode === 'set' && String(cfg.commentText || '').trim() === '');
     const hasPrivacyOp = !cfg.ignoreParams && cfg.privacyMode && cfg.privacyMode !== 'keep';
 
     if (!willChangeStatus && !hasTagOp && !hasRatingOp && !hasCommentOp && !hasPrivacyOp) {
@@ -1497,6 +1513,9 @@
     runner.running = true;
     runner.paused = false;
     runner.stopRequested = false;
+    runner.rateLimitUntil = 0;
+    runner.abortControllers.clear();
+    runner.activeTitles.clear();
     runner.total = queue.length;
     runner.done = 0;
     runner.success = 0;
@@ -1505,10 +1524,12 @@
     runner.lastParams = cfg;
     runner.statusMap.clear();
     for (const it of queue) runner.statusMap.set(it.id, { state: 'pending', text: '等待中' });
+    const serialInterval = Math.max(120, Number(cfg.intervalMs != null ? cfg.intervalMs : settings.intervalMs) || 600);
 
+    try {
     openPanel(); // 确保面板可见以展示进度
     setControlsRunningState();
-    addLog(`开始批量整理，共 ${queue.length} 个条目；间隔 ${settings.intervalMs}ms`, 'info');
+    addLog(`开始批量整理，共 ${queue.length} 个条目；间隔 ${serialInterval}ms`, 'info');
     updateProgressUI();
 
     for (let i = 0; i < queue.length; i++) {
@@ -1574,21 +1595,34 @@
       updateProgressUI();
       renderSelectedList();
 
-      // 请求间隔（最后一条后不额外等待）
+      // 请求间隔（最后一条后不额外等待）；使用可中断等待，点停止/暂停时最多约 100ms 返回
       if (i < queue.length - 1 && !runner.stopRequested) {
-        const interval = Math.max(120, Number(settings.intervalMs) || 600);
-        await sleep(interval);
+        await sleepInterruptible(serialInterval);
       }
     }
-
-    runner.running = false;
-    runner.paused = false;
-    runner.currentTitle = '';
-    setControlsRunningState();
-    updateProgressUI();
-    renderSelectedList();
-    addLog(`本轮结束：成功 ${runner.success}，失败 ${runner.failed}，跳过/未执行 ${runner.skipped}，共 ${runner.total}`, runner.failed ? 'warn' : 'info');
-    toast(`批量整理结束：成功 ${runner.success}，失败 ${runner.failed}，跳过 ${runner.skipped}`, 4200);
+    } catch (err) {
+      const msg = (err && err.message) ? err.message : String(err);
+      addLog('批量任务异常中止：' + msg, 'err');
+      toast('批量任务异常中止：' + msg, 4200);
+      for (const it of queue) {
+        const st = runner.statusMap.get(it.id);
+        if (st && st.state === 'pending') {
+          runner.statusMap.set(it.id, { state: 'skip', text: '未执行（异常中止）' });
+          runner.skipped++;
+        }
+      }
+      runner.done = runner.total;
+    } finally {
+      runner.running = false;
+      runner.paused = false;
+      runner.currentTitle = '';
+      runner.activeTitles.clear();
+      setControlsRunningState();
+      updateProgressUI();
+      renderSelectedList();
+      addLog(`本轮结束：成功 ${runner.success}，失败 ${runner.failed}，跳过/未执行 ${runner.skipped}，共 ${runner.total}`, runner.failed ? 'warn' : 'info');
+      toast(`批量整理结束：成功 ${runner.success}，失败 ${runner.failed}，跳过 ${runner.skipped}`, 4200);
+    }
   }
 
   function abortAllActiveRequests() {
@@ -1684,6 +1718,7 @@
     runner.statusMap.clear();
     for (const it of queue) runner.statusMap.set(it.id, { state: 'pending', text: '等待中' });
 
+    try {
     openPanel();
     setControlsRunningState();
     addLog(`开始批量整理，共 ${queue.length} 个条目；模式：小并发加速（同时 ${concurrency} 条），通道间隔 ${interval}ms`, 'info');
@@ -1713,26 +1748,32 @@
     const workers = [];
     for (let k = 0; k < concurrency; k++) workers.push(worker());
     await Promise.all(workers);
-
-    // 收尾：将未开始即停止的 pending 项统一计为跳过，保证 成功+失败+跳过 = 总数
-    for (const it of queue) {
-      const st = runner.statusMap.get(it.id);
-      if (st && st.state === 'pending') {
-        runner.statusMap.set(it.id, { state: 'skip', text: '未执行（已停止）' });
-        runner.skipped++;
+    } catch (err) {
+      const msg = (err && err.message) ? err.message : String(err);
+      addLog('批量任务异常中止：' + msg, 'err');
+      toast('批量任务异常中止：' + msg, 4200);
+      abortAllActiveRequests();
+    } finally {
+      // 收尾：将未开始即停止的 pending 项统一计为跳过，保证 成功+失败+跳过 = 总数
+      for (const it of queue) {
+        const st = runner.statusMap.get(it.id);
+        if (st && st.state === 'pending') {
+          runner.statusMap.set(it.id, { state: 'skip', text: '未执行（已停止）' });
+          runner.skipped++;
+        }
       }
-    }
-    runner.done = runner.total;
+      runner.done = runner.total;
 
-    runner.running = false;
-    runner.paused = false;
-    runner.currentTitle = '';
-    runner.activeTitles.clear();
-    setControlsRunningState();
-    updateProgressUI();
-    renderSelectedList();
-    addLog(`本轮结束：成功 ${runner.success}，失败 ${runner.failed}，跳过/未执行 ${runner.skipped}，共 ${runner.total}`, runner.failed ? 'warn' : 'info');
-    toast(`批量整理结束：成功 ${runner.success}，失败 ${runner.failed}，跳过 ${runner.skipped}`, 4200);
+      runner.running = false;
+      runner.paused = false;
+      runner.currentTitle = '';
+      runner.activeTitles.clear();
+      setControlsRunningState();
+      updateProgressUI();
+      renderSelectedList();
+      addLog(`本轮结束：成功 ${runner.success}，失败 ${runner.failed}，跳过/未执行 ${runner.skipped}，共 ${runner.total}`, runner.failed ? 'warn' : 'info');
+      toast(`批量整理结束：成功 ${runner.success}，失败 ${runner.failed}，跳过 ${runner.skipped}`, 4200);
+    }
   }
 
   function escapePlain(s) {
@@ -2183,6 +2224,7 @@
       intervalMs: Math.max(150, Number($(NS + '-cfg-interval').value) || settings.intervalMs),
       execMode: $(NS + '-cfg-execmode').value === 'parallel' ? 'parallel' : 'serial',
       concurrency: Math.max(2, Math.min(5, Math.round(Number($(NS + '-cfg-concurrency').value) || settings.concurrency || 3))),
+      verbPref: settings.verbPref || 'auto',
     };
   }
 
@@ -2220,6 +2262,10 @@
 
     if (!hasAnyParam) {
       toast('请至少选择一种修改：点击上方一键状态按钮，或在参数区选择标签/评分/短评/隐私修改', 3800);
+      return;
+    }
+    if (!cfg.ignoreParams && cfg.commentMode === 'set' && String(cfg.commentText || '').trim() === '') {
+      toast('短评选择了「设置为自定义内容」但内容为空：请填写内容，或改选「清空短评」', 4200);
       return;
     }
 
@@ -2337,11 +2383,10 @@
     return true;
   }
 
-  // 推荐小圆片专用校验：除了合法标签名，还过滤纯数字标签与纯符号，避免人数/数字刷屏
+  // 推荐小圆片专用校验：过滤纯符号；不再过滤纯数字（如 1999、2008 是站点真实标签，人数已在解析阶段剥离）
   function isRecommendableTag(name) {
     if (!isValidTagName(name)) return false;
     const t = String(name).trim();
-    if (/^\d+$/.test(t)) return false;
     if (/^[.,，。:：;；!！?？\-_+~～]+$/.test(t)) return false;
     return true;
   }
@@ -2445,8 +2490,8 @@
       if (isValidTagName(directText) && !/^\d+$/.test(directText)) name = directText;
     }
 
-    // 5) 纯数字 span 兜底（仅当 href 无标签参数时）
-    if (!name && spanTextAny && isValidTagName(spanTextAny)) name = spanTextAny;
+    // 5) 非数字 span 兜底（仅当 href 无标签参数时；纯数字 span 更可能是人数而非标签名）
+    if (!name && spanTextAny && isValidTagName(spanTextAny) && !/^\d+$/.test(spanTextAny)) name = spanTextAny;
 
     // 6) 全文拆分兜底
     if (!name) {
@@ -2498,7 +2543,6 @@
       const out = [];
       const seen = new Set();
       for (const tok of curTags) {
-        if (/^\d+$/.test(tok)) continue;
         let t = tok;
         if (!knownMap.has(tok.toLowerCase()) && !isQuarterTag(tok)) {
           const sp = splitRawTagText(tok);
@@ -2537,28 +2581,12 @@
 
   // ==================== 常用标签（对应网站条目公共常用标签：原「热门标签」重新定义为常用标签） ====================
   const COMMON_TAGS_MAX = 40;
-  const TAGS_DISPLAY_ROWS = 4;
-  const commonTagState = { token: 0, cacheKey: '', tags: [], running: false };
-
-  // 按真实渲染位置截断到指定行数（默认 4 行），避免标签长短不一时多出半行或溢出成 8 行
-  function trimChipsToRows(box, maxRows) {
-    if (!box || box.clientWidth <= 0) return; // 隐藏态由 CSS max-height 兜底，打开面板可见时精确截断 DOM
-    const chips = Array.from(box.children).filter((el) => el.classList && el.classList.contains(NS + '-chip'));
-    if (chips.length <= 1) return;
-    let rowCount = 1;
-    let rowTop = chips[0].offsetTop;
-    for (let i = 1; i < chips.length; i++) {
-      const top = chips[i].offsetTop;
-      if (top > rowTop + 6) {
-        rowCount++;
-        if (rowCount > maxRows) {
-          for (let j = i; j < chips.length; j++) chips[j].remove();
-          return;
-        }
-        rowTop = top;
-      }
-    }
-  }
+  const COMMON_FETCH_CONCURRENCY = 5; // 小并发读取公开 API，24 个条目约 5 波完成
+  const COMMON_HTML_FALLBACK_MAX = 8; // API 全部失败时，最多只对前 8 个条目回退抓详情页 HTML
+  const COMMON_TAGS_CACHE_PREFIX = 'bgmBatchOrganizer.commonTags.v1:';
+  const COMMON_TAGS_CACHE_TTL = 30 * 60 * 1000;
+  const commonTagState = { token: 0, cacheKey: '', tags: [], running: false, rateLimitUntil: 0 };
+  let commonHtmlFallbackBudget = COMMON_HTML_FALLBACK_MAX;
 
   function renderCommonChips(list) {
     const box = document.getElementById(NS + '-chips');
@@ -2567,7 +2595,29 @@
     for (const t of (list || [])) {
       if (isRecommendableTag(t)) box.appendChild(buildTagChip(t));
     }
-    trimChipsToRows(box, TAGS_DISPLAY_ROWS);
+  }
+
+  function commonTagsCacheKey(ids) {
+    return COMMON_TAGS_CACHE_PREFIX + (location.pathname || '') + (location.search || '') + '|' + ids.join(',');
+  }
+
+  function readCommonTagsCache(key) {
+    try {
+      if (!window.sessionStorage) return null;
+      const raw = sessionStorage.getItem(key);
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      if (!obj || !Array.isArray(obj.tags) || !obj.ts) return null;
+      if (Date.now() - obj.ts > COMMON_TAGS_CACHE_TTL) return null;
+      return obj.tags.filter(isRecommendableTag);
+    } catch (_) { return null; }
+  }
+
+  function writeCommonTagsCache(key, tags) {
+    try {
+      if (!window.sessionStorage || !tags || !tags.length) return;
+      sessionStorage.setItem(key, JSON.stringify({ ts: Date.now(), tags: tags }));
+    } catch (_) {}
   }
 
   // 从详情页 HTML 解析网站原生「大家将 XX 标注为」标签区（.subject_tag_section），排除「更多 +」按钮
@@ -2605,12 +2655,17 @@
     return out;
   }
 
-  // 获取单个条目的公共常用标签：优先官方 v0 API（name/count 天然分离），失败回退详情页 HTML 解析
+  // 获取单个条目的公共常用标签：优先官方 v0 API（name/count 天然分离），失败时在预算内回退详情页 HTML 解析
   async function fetchSubjectCommonTags(id) {
     if (typeof window.fetch !== 'function') return [];
+    const apiTimeout = 5000;
     for (let attempt = 1; attempt <= 2; attempt++) {
+      // 并发抓取触发 429 时先等全局冷却，避免多个 worker 一起撞限流
+      while (Date.now() < commonTagState.rateLimitUntil) {
+        await sleep(Math.min(500, Math.max(20, commonTagState.rateLimitUntil - Date.now())));
+      }
       const ctrl = new AbortController();
-      const timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 10000);
+      const timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, apiTimeout);
       try {
         const resp = await window.fetch('https://api.bgm.tv/v0/subjects/' + encodeURIComponent(id), {
           method: 'GET',
@@ -2620,7 +2675,10 @@
         });
         clearTimeout(timer);
         if (resp.status === 429 || resp.status >= 500) {
-          await sleep(1000 * attempt);
+          if (resp.status === 429) {
+            commonTagState.rateLimitUntil = Math.max(commonTagState.rateLimitUntil, Date.now() + 2000);
+          }
+          if (attempt < 2) await sleep(resp.status === 429 ? 1200 : 700);
           continue;
         }
         if (resp.ok) {
@@ -2639,12 +2697,15 @@
         break;
       } catch (_) {
         clearTimeout(timer);
-        if (attempt < 2) await sleep(500);
+        if (attempt < 2) await sleep(400);
       }
     }
 
+    // 只对少数 API 失败条目回退详情页 HTML，避免整轮被坏条目拖慢
+    if (commonHtmlFallbackBudget <= 0) return [];
+    commonHtmlFallbackBudget--;
     const ctrl2 = new AbortController();
-    const timer2 = setTimeout(() => { try { ctrl2.abort(); } catch (_) {} }, 10000);
+    const timer2 = setTimeout(() => { try { ctrl2.abort(); } catch (_) {} }, 6000);
     try {
       const resp = await window.fetch('/subject/' + encodeURIComponent(id), {
         method: 'GET',
@@ -2668,21 +2729,6 @@
     return arr.slice(0, COMMON_TAGS_MAX).map((x) => x.name);
   }
 
-  function collectDomCommonTags() {
-    const map = new Map();
-    const links = document.querySelectorAll('.subject_tag_section a.l, .subject_tag_section a[href*="/tag/"], a[href*="/tag/"], a[href*="?tag="]');
-    links.forEach((a) => {
-      if (a.closest && (a.closest('#' + NS + '-panel-root') || a.id === 'show_user_tags')) return;
-      const p = parseTagLink(a);
-      if (!p || !isRecommendableTag(p.name)) return;
-      const low = p.name.toLowerCase();
-      const prev = map.get(low);
-      if (prev) prev.count += p.count;
-      else map.set(low, { name: p.name, count: p.count });
-    });
-    return Array.from(map.values()).sort((a, b) => b.count - a.count).slice(0, COMMON_TAGS_MAX).map((x) => x.name);
-  }
-
   function getPageSubjectIds() {
     let ids = collectPageItems().map((it) => String(it.id));
     ids = Array.from(new Set(ids)).filter(Boolean).slice(0, 24);
@@ -2698,65 +2744,96 @@
   }
 
   // 第一行「常用标签」：对应网站条目的公共标签（大家标注为），按使用人数排序，不显示人数数字
+  // 5 路并发读取官方 API + 完成即渐进渲染 + 本页 sessionStorage 缓存（30 分钟内秒开）
   function ensureCommonTagsCollect(force) {
     const box = document.getElementById(NS + '-chips');
     if (!box) return;
-
-    const domTags = collectDomCommonTags();
-    if (!force && commonTagState.tags.length) {
-      renderCommonChips(commonTagState.tags);
-    } else if (domTags.length) {
-      renderCommonChips(domTags.slice(0, COMMON_TAGS_MAX));
-    }
-
-    if (typeof window.fetch !== 'function') return;
     const ids = getPageSubjectIds();
-    if (!ids.length) return;
-
     const key = ids.join(',');
-    if (!force && commonTagState.cacheKey === key && commonTagState.tags.length > 0) {
+    if (!ids.length) {
+      commonTagState.token++;
+      commonTagState.running = false;
+      commonTagState.tags = [];
+      commonTagState.cacheKey = '';
+      renderCommonChips([]);
+      return;
+    }
+    const cacheKey = commonTagsCacheKey(ids);
+    const prevKey = commonTagState.cacheKey;
+
+    if (!force && commonTagState.tags.length && prevKey === key) {
       renderCommonChips(commonTagState.tags);
       return;
     }
-    if (commonTagState.running && commonTagState.cacheKey === key && !force) return;
+    if (!force) {
+      const cached = readCommonTagsCache(cacheKey);
+      if (cached && cached.length) {
+        commonTagState.token++;
+        commonTagState.running = false;
+        commonTagState.tags = cached;
+        commonTagState.cacheKey = key;
+        renderCommonChips(cached);
+        return;
+      }
+    }
+    if (commonTagState.running && prevKey === key && !force) return;
+    if (typeof window.fetch !== 'function') return;
 
     const myToken = ++commonTagState.token;
     commonTagState.running = true;
     commonTagState.cacheKey = key;
+    if (prevKey !== key) {
+      commonTagState.tags = [];
+      renderCommonChips([]);
+    }
+    commonHtmlFallbackBudget = COMMON_HTML_FALLBACK_MAX;
 
     const progressEl = () => document.getElementById(NS + '-common-progress');
+    const pEl0 = progressEl();
+    if (pEl0) pEl0.textContent = '常用标签收集 0/' + ids.length;
+
     const aggMap = new Map();
+    let doneCount = 0;
+    let nextIndex = 0;
 
     (async () => {
-      for (let i = 0; i < ids.length; i++) {
-        if (myToken !== commonTagState.token) return;
-        // 批量写收藏运行时先让路，避免并发抢请求触发限流
-        while (runner.running && myToken === commonTagState.token) {
-          await sleep(1000);
+      const worker = async () => {
+        while (true) {
+          if (myToken !== commonTagState.token) return;
+          // 批量写收藏运行时先让路，避免并发抢请求触发限流
+          while (runner.running && myToken === commonTagState.token) {
+            await sleep(1000);
+          }
+          if (myToken !== commonTagState.token) return;
+          const i = nextIndex++;
+          if (i >= ids.length) return;
+
+          const tags = await fetchSubjectCommonTags(ids[i]);
+          if (myToken !== commonTagState.token) return;
+
+          for (const t of tags) {
+            if (!isRecommendableTag(t.name)) continue;
+            const low = t.name.toLowerCase();
+            const prev = aggMap.get(low);
+            if (prev) { prev.totalUsers += t.count; prev.itemCount += 1; }
+            else aggMap.set(low, { name: t.name, totalUsers: t.count, itemCount: 1 });
+          }
+          doneCount++;
+          commonTagState.tags = computeCommonTagsFromAgg(aggMap);
+          renderCommonChips(commonTagState.tags);
+          const pEl = progressEl();
+          if (pEl) pEl.textContent = '常用标签收集 ' + doneCount + '/' + ids.length;
         }
-        if (myToken !== commonTagState.token) return;
+      };
 
-        const pEl = progressEl();
-        if (pEl) pEl.textContent = '常用标签收集 ' + (i + 1) + '/' + ids.length;
-
-        const tags = await fetchSubjectCommonTags(ids[i]);
-        if (myToken !== commonTagState.token) return;
-
-        for (const t of tags) {
-          if (!isRecommendableTag(t.name)) continue;
-          const low = t.name.toLowerCase();
-          const prev = aggMap.get(low);
-          if (prev) { prev.totalUsers += t.count; prev.itemCount += 1; }
-          else aggMap.set(low, { name: t.name, totalUsers: t.count, itemCount: 1 });
-        }
-        commonTagState.tags = computeCommonTagsFromAgg(aggMap);
-        renderCommonChips(commonTagState.tags);
-
-        if (i < ids.length - 1) await sleep(200);
-      }
+      const workerCount = Math.min(COMMON_FETCH_CONCURRENCY, ids.length);
+      const workers = [];
+      for (let k = 0; k < workerCount; k++) workers.push(worker());
+      await Promise.all(workers);
 
       if (myToken !== commonTagState.token) return;
       commonTagState.running = false;
+      if (commonTagState.tags.length) writeCommonTagsCache(cacheKey, commonTagState.tags);
       const pEl = progressEl();
       if (pEl) pEl.textContent = '';
     })().catch(() => {
@@ -2771,7 +2848,9 @@
   // ==================== 我的标签（网站对该用户定义/记录的个人标签，与网站收藏框「我的标签」对应） ====================
   const MY_TAGS_MAX = 48;
   const MY_TAGS_CACHE_KEY = 'bgmBatchOrganizer.myTags.v1';
-  const myTagState = { token: 0, tags: [], running: false };
+  const MY_TAGS_REFRESH_INTERVAL = 5 * 60 * 1000;
+  const MY_TAGS_API_MAX_PAGES = 30;
+  const myTagState = { token: 0, tags: [], running: false, loadedAt: 0, username: '' };
 
   function renderMyChips(list) {
     const box = document.getElementById(NS + '-my-chips');
@@ -2780,7 +2859,6 @@
     for (const t of (list || [])) {
       if (isRecommendableTag(t)) box.appendChild(buildTagChip(t));
     }
-    trimChipsToRows(box, TAGS_DISPLAY_ROWS);
   }
 
   function mergeUniqueTagNames(listOfLists, maxCount) {
@@ -2800,8 +2878,20 @@
     return out;
   }
 
-  // 读取当前页侧栏原生 #userTagList（网站展示的用户个人标签列表）
+  function isOwnCollectionListPage() {
+    const m = location.pathname.match(/^\/(?:anime|book|game|music|real)\/list\/([^/]+)/);
+    if (!m) return false;
+    const me = getCurrentUsername();
+    if (!me) return false;
+    let listUser = m[1];
+    try { listUser = decodeURIComponent(m[1]); } catch (_) {}
+    return listUser.toLowerCase() === me.toLowerCase();
+  }
+
+  // 读取当前页侧栏原生 #userTagList（网站展示的用户个人标签列表）；仅当前登录用户自己的列表页才采集
   function collectSidebarMyTags() {
+    if (!isLoggedIn()) return [];
+    if (isCollectionListPage() && !isOwnCollectionListPage()) return [];
     const out = [];
     document.querySelectorAll('#userTagList a.l, #userTagList a').forEach((a) => {
       if (a.closest && a.closest('#' + NS + '-panel-root')) return;
@@ -2813,11 +2903,12 @@
 
   function readCachedMyTags(username) {
     try {
+      if (!username) return [];
       const raw = window.localStorage ? localStorage.getItem(MY_TAGS_CACHE_KEY) : null;
       if (!raw) return [];
       const obj = JSON.parse(raw);
       if (!obj || !Array.isArray(obj.tags)) return [];
-      if (username && obj.username && obj.username !== username) return [];
+      if (String(obj.username || '') !== String(username || '')) return [];
       return obj.tags.filter(isRecommendableTag);
     } catch (_) { return []; }
   }
@@ -2831,22 +2922,41 @@
     } catch (_) {}
   }
 
-  // 解析网站原生收藏编辑弹窗（/update/{id}）：按标题文字「我的标签」精确定位对应 .tagList
-  function extractMyTagsFromTagLists(doc) {
-    if (!doc) return [];
+  // 解析网站原生收藏编辑弹窗（/update/{id}）：从「我的标签」标题出发找相邻/后续 .tagList，不依赖数组下标对齐
+  function findMyTagsList(doc) {
     const lists = Array.from(doc.querySelectorAll('div.tagList, ul.tagList, .tagList'));
-    if (!lists.length) return [];
-    let target = null;
+    if (!lists.length) return null;
     for (const list of lists) {
       const tip = list.querySelector('.tip_j');
-      if (tip && (tip.textContent || '').indexOf('我的标签') !== -1) { target = list; break; }
+      if (tip && (tip.textContent || '').indexOf('我的标签') !== -1) return list;
     }
-    if (!target) {
-      const tips = Array.from(doc.querySelectorAll('.tip_j.ll, .tip_j'));
-      for (let i = 0; i < tips.length && i < lists.length; i++) {
-        if ((tips[i].textContent || '').indexOf('我的标签') !== -1) { target = lists[i]; break; }
+    const tips = Array.from(doc.querySelectorAll('.tip_j.ll, .tip_j'));
+    for (const tip of tips) {
+      if ((tip.textContent || '').indexOf('我的标签') === -1) continue;
+      // 1) 标题与列表为兄弟：取其后第一个 .tagList（或包含 .tagList 的容器）
+      let sib = tip.nextElementSibling;
+      for (let guard = 0; sib && guard < 6; guard++) {
+        if (sib.matches && sib.matches('.tagList')) return sib;
+        const inner = sib.querySelector ? sib.querySelector('.tagList') : null;
+        if (inner) return inner;
+        sib = sib.nextElementSibling;
       }
+      // 2) 标题在某容器内，列表在同一父容器/上级容器内：取最后（网站顺序「常用标签」在前、「我的标签」在后）
+      let parent = tip.parentElement;
+      for (let guard = 0; parent && guard < 4; guard++) {
+        const candidates = Array.from(parent.querySelectorAll('.tagList'));
+        if (candidates.length) return candidates[candidates.length - 1];
+        parent = parent.parentElement;
+      }
+      // 3) 兜底：文档里正好有两个列表时取最后一个
+      if (lists.length >= 2) return lists[lists.length - 1];
     }
+    return null;
+  }
+
+  function extractMyTagsFromTagLists(doc) {
+    if (!doc) return [];
+    const target = findMyTagsList(doc);
     if (!target) return [];
 
     const anchors = Array.from(target.querySelectorAll('a[data-add-tag]'));
@@ -2886,24 +2996,40 @@
     }
   }
 
-  // 官方收藏接口：读取该用户收藏条目里的个人 tags 数组并按使用频次降序汇总
+  // 官方收藏接口：分页读取该用户收藏条目里的个人 tags 数组并按使用频次降序汇总
   async function fetchMyTagsFromApi(username) {
     if (!username || typeof window.fetch !== 'function') return [];
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 10000);
-    try {
-      const resp = await window.fetch('https://api.bgm.tv/v0/users/' + encodeURIComponent(username) + '/collections?limit=100', {
-        method: 'GET',
-        credentials: 'omit',
-        signal: ctrl.signal,
-        headers: { 'Accept': 'application/json' }
-      });
-      clearTimeout(timer);
-      if (!resp.ok) return [];
-      const data = await resp.json();
-      if (!data || !Array.isArray(data.data)) return [];
-      const freq = new Map();
-      for (const item of data.data) {
+    const freq = new Map();
+    const limit = 100;
+    for (let page = 0; page < MY_TAGS_API_MAX_PAGES; page++) {
+      const offset = page * limit;
+      let data = null;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 10000);
+        try {
+          const resp = await window.fetch('https://api.bgm.tv/v0/users/' + encodeURIComponent(username) + '/collections?limit=' + limit + '&offset=' + offset, {
+            method: 'GET',
+            credentials: 'omit',
+            signal: ctrl.signal,
+            headers: { 'Accept': 'application/json' }
+          });
+          clearTimeout(timer);
+          if (resp.status === 429 || resp.status >= 500) {
+            if (attempt < 2) await sleep(1500 * attempt);
+            continue;
+          }
+          if (!resp.ok) { data = null; break; }
+          data = await resp.json();
+          break;
+        } catch (_) {
+          clearTimeout(timer);
+          if (attempt < 2) await sleep(600);
+        }
+      }
+      if (!data || !Array.isArray(data.data)) break;
+      const items = data.data;
+      for (const item of items) {
         const tags = item && Array.isArray(item.tags) ? item.tags : [];
         const itemSeen = new Set();
         for (const t of tags) {
@@ -2917,16 +3043,17 @@
           else freq.set(low, { name: s, count: 1 });
         }
       }
-      return Array.from(freq.values()).sort((a, b) => b.count - a.count).map((x) => x.name);
-    } catch (_) {
-      clearTimeout(timer);
-      return [];
+      const total = typeof data.total === 'number' ? data.total : null;
+      if (items.length < limit) break;
+      if (total != null && offset + items.length >= total) break;
+      if (page < MY_TAGS_API_MAX_PAGES - 1) await sleep(120);
     }
+    return Array.from(freq.values()).sort((a, b) => b.count - a.count).map((x) => x.name);
   }
 
   function getEffectiveUsername() {
     let username = getCurrentUsername();
-    if (!username) {
+    if (!username && isLoggedIn()) {
       const m = String(window.location && window.location.pathname || '').match(/\/list\/([^/?#]+)\//);
       if (m) { try { username = decodeURIComponent(m[1]); } catch (_) { username = m[1]; } }
     }
@@ -2939,6 +3066,11 @@
     if (!box) return;
 
     const username = getEffectiveUsername();
+    if (myTagState.username !== username) {
+      myTagState.tags = [];
+      myTagState.loadedAt = 0;
+      myTagState.username = username;
+    }
     const sidebarTags = collectSidebarMyTags();
     const cachedTags = readCachedMyTags(username);
     if (!force && myTagState.tags.length) {
@@ -2950,6 +3082,7 @@
 
     if (typeof window.fetch !== 'function') return;
     if (myTagState.running && !force) return;
+    if (!force && myTagState.loadedAt && (Date.now() - myTagState.loadedAt) < MY_TAGS_REFRESH_INTERVAL && myTagState.tags.length) return;
 
     const ids = getPageSubjectIds();
     const firstId = ids.length ? ids[0] : '';
@@ -2958,25 +3091,35 @@
     const myToken = ++myTagState.token;
     myTagState.running = true;
 
-    Promise.all([
-      fetchMyTagsFromUpdateDialog(firstId),
-      fetchMyTagsFromApi(username)
-    ]).then((results) => {
+    let dialogTags = [];
+    let apiTags = [];
+    let remaining = 2;
+    let finished = false;
+
+    const finish = () => {
       if (myToken !== myTagState.token) return;
-      myTagState.running = false;
-      const dialogTags = results[0] || [];
-      const apiTags = results[1] || [];
       const merged = mergeUniqueTagNames([dialogTags, apiTags, sidebarTags, myTagState.tags], MY_TAGS_MAX);
-      const pEl = progressEl();
       if (merged.length) {
         myTagState.tags = merged;
         renderMyChips(merged);
         writeCachedMyTags(username, merged);
-        if (pEl) pEl.textContent = '';
-      } else if (pEl) {
-        pEl.textContent = '暂未获取到我的标签（登录 Bangumi 后自动同步）';
       }
-    }).catch(() => {
+      remaining--;
+      if (remaining > 0) return;
+      finished = true;
+      myTagState.running = false;
+      myTagState.loadedAt = Date.now();
+      const pEl = progressEl();
+      if (pEl) {
+        if (!merged.length) pEl.textContent = username ? '暂未获取到我的标签（登录 Bangumi 后自动同步）' : '登录后可同步我的标签';
+        else pEl.textContent = '';
+      }
+    };
+
+    Promise.all([
+      fetchMyTagsFromUpdateDialog(firstId).then((tags) => { dialogTags = tags || []; finish(); }, () => finish()),
+      fetchMyTagsFromApi(username).then((tags) => { apiTags = tags || []; finish(); }, () => finish())
+    ]).catch(() => {
       if (myToken === myTagState.token) myTagState.running = false;
     });
   }
