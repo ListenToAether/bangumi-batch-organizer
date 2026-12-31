@@ -37,7 +37,7 @@
 1. 电脑端登录 Bangumi，打开 <https://bgm.tv/dev/app/create>：
    - **类型手动选择「组件」**（不要选默认的网页 OAuth 应用）；
    - 应用名随便填，主页地址可留空或填 `https://bgm.tv/`，**不要勾选跨域**；点创建。
-2. 点击「添加新版本」，版本号填 `1.2.4`（老用户直接在原应用「添加新版本」升级即可，无需重建应用）：
+2. 点击「添加新版本」，版本号填 `1.2.4`
    - **JavaScript 栏**：粘贴本仓库 [bangumi-batch-organizer.gadget.js](https://github.com/ListenToAether/bangumi-batch-organizer/blob/main/bangumi-batch-organizer.gadget.js) 的全部内容；
    - **CSS 栏**：留空（脚本自动注入样式并适配暗色模式）；
    - 编辑摘要可填「v1.2.4 常用标签加速与稳定性修复」，点保存。
@@ -63,7 +63,6 @@
 ## 🔄 如何更新到最新版本
 
 - **油猴用户**：脚本已配置自动更新，点击油猴菜单里的「检查更新」即可获取本仓库最新版本；也可手动重新打开上方安装直链覆盖安装（本地配置不受影响）。
-- **超合金用户**：在本仓库下载最新的 `bangumi-batch-organizer.gadget.js`，到你的开发者平台应用里「添加新版本」、提高版本号、替换 JavaScript 内容并保存，然后在超合金设置中切换到新版本。
 
 ## 📄 License
 
