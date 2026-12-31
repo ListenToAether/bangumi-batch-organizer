@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bangumi 目录批量一键整理（状态/标签/评分）
 // @namespace    https://bgm.tv/
-// @version      1.2.1
+// @version      1.2.3
 // @description  在目录/收藏列表上方工具条提供「一键整理已选项」：批量点选/勾选、一键看过/玩过/读过/听过、在看/在玩切换，支持追加/覆盖/移除标签、评分、短评，支持慢速串行与小并发加速两种模式。
 // @author       ListenToAether
 // @license      MIT
@@ -620,7 +620,7 @@
         box-sizing: border-box;
       }
       .${NS}-grow { flex: 1; min-width: 120px; }
-      .${NS}-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+      .${NS}-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; max-height: 114px; overflow: hidden; }
       .${NS}-chip {
         font-size: 11px;
         padding: 1px 8px;
@@ -762,7 +762,7 @@
     btn.href = 'javascript:;';
     btn.id = NS + '-entry';
     btn.title = '批量勾选目录/收藏列表中的番剧、游戏、书籍、音乐，一键修改看过/玩过/在看/在玩状态、添加标签、评分等';
-    btn.innerHTML = '⚡ 批量一键整理 <span class="' + NS + '-count-pill" title="当前已勾选条目数">0</span>';
+    btn.innerHTML = '批量一键整理 <span class="' + NS + '-count-pill" title="当前已勾选条目数">0</span>';
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -816,7 +816,7 @@
 
   function placeEntryButton() {
     // 按用户要求：不再在顶部「收藏目录」旁或排序栏插入重复的胶囊入口按钮，
-    // 只保留列表上方工具条右侧的「⚡ 一键整理已选项」。若发现残留旧按钮则移除。
+    // 只保留列表上方工具条右侧的「一键整理已选项」。若发现残留旧按钮则移除。
     const oldBtn = document.getElementById(NS + '-entry');
     if (oldBtn) oldBtn.remove();
   }
@@ -931,7 +931,7 @@
         <button type="button" id="${NS}-tb-kw-only" title="只勾选标题包含关键词的条目（清除其他勾选）">仅选匹配</button>
         <span style="flex:1"></span>
         <span>已选 <b id="${NS}-tb-count" style="color:#e06388;">0</b> / 本页 <b id="${NS}-tb-page-count">0</b></span>
-        <button type="button" class="${NS}-primary-tool" id="${NS}-tb-open">⚡ 一键整理已选项</button>
+        <button type="button" class="${NS}-primary-tool" id="${NS}-tb-open">一键整理已选项</button>
       `;
       bindToolbarEvents(tb);
     }
@@ -1800,7 +1800,7 @@
     root.innerHTML = `
       <div class="${NS}-modal" id="${NS}-modal" role="dialog" aria-label="批量一键整理面板">
         <div class="${NS}-m-header" id="${NS}-m-drag">
-          <h3>⚡ Bangumi 批量一键整理 <span style="font-size:11px;font-weight:normal;opacity:.92;">状态 · 标签 · 评分 · 短评 · 隐私</span></h3>
+          <h3>Bangumi 批量一键整理 <span style="font-size:11px;font-weight:normal;opacity:.92;">状态 · 标签 · 评分 · 短评 · 隐私</span></h3>
           <button type="button" id="${NS}-btn-min" title="最小化（后台继续运行）">—</button>
           <button type="button" id="${NS}-btn-close" title="关闭（运行中仅最小化）">×</button>
         </div>
@@ -1839,17 +1839,21 @@
             <div class="${NS}-form-row" style="align-items:flex-start;">
               <label class="${NS}-lbl">常用标签</label>
               <div style="flex:1;">
-                <div class="${NS}-chips" id="${NS}-chips"></div>
+                <div style="display:flex;align-items:flex-start;gap:6px;">
+                  <div class="${NS}-chips" id="${NS}-chips" style="margin-top:0;flex:1;"></div>
+                  <button type="button" class="${NS}-btn" id="${NS}-common-refresh" style="padding:1px 7px;font-size:12px;line-height:20px;flex-shrink:0;" title="重新收集常用标签（对应网站条目的公共常用标签）">↻</button>
+                </div>
+                <div id="${NS}-common-progress" style="font-size:11px;color:#888;margin-top:2px;"></div>
               </div>
             </div>
             <div class="${NS}-form-row" style="align-items:flex-start;">
-              <label class="${NS}-lbl">热门标签</label>
+              <label class="${NS}-lbl">我的标签</label>
               <div style="flex:1;">
                 <div style="display:flex;align-items:flex-start;gap:6px;">
-                  <div class="${NS}-chips" id="${NS}-hot-chips" style="margin-top:0;flex:1;"></div>
-                  <button type="button" class="${NS}-btn" id="${NS}-hot-refresh" style="padding:1px 7px;font-size:12px;line-height:20px;flex-shrink:0;" title="重新收集本页条目热门标签">↻</button>
+                  <div class="${NS}-chips" id="${NS}-my-chips" style="margin-top:0;flex:1;"></div>
+                  <button type="button" class="${NS}-btn" id="${NS}-my-refresh" style="padding:1px 7px;font-size:12px;line-height:20px;flex-shrink:0;" title="重新同步我的标签（网站记录的当前用户个人标签）">↻</button>
                 </div>
-                <div id="${NS}-hot-progress" style="font-size:11px;color:#888;margin-top:2px;"></div>
+                <div id="${NS}-my-progress" style="font-size:11px;color:#888;margin-top:2px;"></div>
               </div>
             </div>
             <div class="${NS}-form-row">
@@ -2054,9 +2058,13 @@
       saveSettings();
     });
 
-    const hotRefreshBtn = $('hot-refresh');
-    if (hotRefreshBtn) hotRefreshBtn.addEventListener('click', () => {
-      ensureHotTagsCollect(true);
+    const commonRefreshBtn = $('common-refresh');
+    if (commonRefreshBtn) commonRefreshBtn.addEventListener('click', () => {
+      ensureCommonTagsCollect(true);
+    });
+    const myRefreshBtn = $('my-refresh');
+    if (myRefreshBtn) myRefreshBtn.addEventListener('click', () => {
+      ensureMyTagsCollect(true);
     });
 
     $('cfg-execmode').addEventListener('change', (e) => {
@@ -2342,8 +2350,24 @@
     if (typeof name !== 'string') return false;
     const t = name.trim();
     if (!t || t.length > 30 || /\s/.test(t)) return false;
-    if (t === '更多' || t === '收起' || t === '更多+' || t === '+') return false;
+    if (t.indexOf('更多') === 0 || t.indexOf('收起') === 0 || t === '+') return false;
     return true;
+  }
+
+  // 推荐小圆片专用校验：除了合法标签名，还过滤纯数字标签与纯符号，避免人数/数字刷屏
+  function isRecommendableTag(name) {
+    if (!isValidTagName(name)) return false;
+    const t = String(name).trim();
+    if (/^\d+$/.test(t)) return false;
+    if (/^[.,，。:：;；!！?？\-_+~～]+$/.test(t)) return false;
+    return true;
+  }
+
+  // 只从 <small> 等人数节点提取数字，绝不污染标签名
+  function extractCountNumber(text) {
+    const digits = String(text || '').replace(/[^0-9]/g, '');
+    if (!digits) return 0;
+    return parseInt(digits, 10) || 0;
   }
 
   // 纯文本拆分「人数 + 标签名」：通吃 179剧场版 / 剧场版 179 / 剧场版179 / 532026年7月 / 21A-1Pictures
@@ -2382,63 +2406,98 @@
     return { name: s, count: 1 };
   }
 
-  // 从标签链接提取 { name, count }：子元素人数 -> href(/tag/ 或 ?tag=) -> 文本拆分
+  // 从标签链接提取 { name, count }：网站真实结构为 <a class="l"><span>标签名</span> <small>人数</small></a>
+  // 修复要点：人数只从 <small> 或去除标签名后的剩余文本提取；标签名优先取 data-add-tag / 非数字 <span> / href 的 tag 参数
   function parseTagLink(a) {
-    if (!a) return null;
+    if (!a || a.id === 'show_user_tags') return null;
     const raw = (a.textContent || '').replace(/\s+/g, ' ').trim();
+    if (raw === '更多' || raw === '更多+' || raw === '更多 +' || raw === '收起') return null;
 
-    // 1) 子元素中存在独立纯数字元素（如 <span class="count">179</span>），移除后取剩余为标签名
-    try {
-      const clone = a.cloneNode(true);
-      const leaves = Array.from(clone.querySelectorAll('*'));
-      for (const el of leaves) {
-        if (el.children.length === 0) {
-          const t = (el.textContent || '').trim();
-          const mm = t.match(/^[（(]?\s*(\d{1,6})\s*[)）]?$/);
-          if (mm) {
-            const cnt = parseInt(mm[1], 10) || 1;
-            if (el.parentNode) el.parentNode.removeChild(el);
-            const restName = (clone.textContent || '').trim();
-            if (isValidTagName(restName)) return { name: restName, count: cnt };
-            break;
-          }
-        }
-      }
-    } catch (_) {}
-
-    // 2) href 提取标签名（兼容 /tag/xxx 与 ?tag=xxx / &tag=xxx 筛选链接）
     const href = a.getAttribute('href') || '';
+    const dataTag = (a.getAttribute('data-add-tag') || '').trim();
+
+    // 人数：只从 <small> 中取（且排除「更多 +」提示）
+    let cnt = 0;
+    const smallEl = a.querySelector ? a.querySelector('small') : null;
+    if (smallEl && (smallEl.textContent || '').indexOf('更多') === -1) {
+      cnt = extractCountNumber(smallEl.textContent);
+    }
+
+    // href 中的纯标签名（/tag/xxx 或 ?tag=xxx）
     let hrefName = '';
     const hm = href.match(/\/tag\/([^?#]+)/) || href.match(/[?&]tag=([^&#]+)/);
     if (hm) {
       try { hrefName = decodeURIComponent(hm[1]).trim(); } catch (_) { hrefName = hm[1].trim(); }
     }
-    if (isValidTagName(hrefName)) {
-      const lowRaw = raw.toLowerCase();
-      const lowName = hrefName.toLowerCase();
-      const idx = lowRaw.indexOf(lowName);
-      if (idx >= 0) {
-        const rest = raw.slice(0, idx) + ' ' + raw.slice(idx + hrefName.length);
-        const dm = rest.match(/(\d{1,6})/);
-        const cnt = dm ? (parseInt(dm[1], 10) || 1) : 1;
-        return { name: hrefName, count: cnt };
-      }
-      return { name: hrefName, count: 1 };
+
+    let name = '';
+    // 1) 原生收藏弹窗标签链接自带 data-add-tag，最准确
+    if (dataTag && isValidTagName(dataTag)) {
+      name = dataTag;
     }
 
-    // 3) 纯文本拆分兜底
-    const sp = splitRawTagText(raw);
-    if (sp && isValidTagName(sp.name)) return sp;
-    return null;
+    // 2) 非数字的 <span> 文本（排除 class 为 num/count/grey 的人数角标）
+    let spanTextAny = '';
+    if (!name && a.querySelectorAll) {
+      const spans = Array.from(a.querySelectorAll('span'));
+      for (const spEl of spans) {
+        const st = (spEl.textContent || '').trim();
+        const cls = String(spEl.className || '');
+        if (!st || /num|count|grey/i.test(cls)) continue;
+        if (!spanTextAny) spanTextAny = st;
+        if (isValidTagName(st) && !/^\d+$/.test(st)) { name = st; break; }
+      }
+    }
+
+    // 3) href 解码出的标签名（覆盖侧栏 179剧场版、?tag=xxx 以及数字标签名 1999）
+    if (!name && hrefName && isValidTagName(hrefName)) {
+      name = hrefName;
+    }
+
+    // 4) <a> 的直接文本节点（例如 <a><small>179</small>剧场版</a> 中的 剧场版）
+    if (!name) {
+      const directText = Array.from(a.childNodes || [])
+        .filter((n) => n.nodeType === 3)
+        .map((n) => n.textContent || '').join('').trim();
+      if (isValidTagName(directText) && !/^\d+$/.test(directText)) name = directText;
+    }
+
+    // 5) 纯数字 span 兜底（仅当 href 无标签参数时）
+    if (!name && spanTextAny && isValidTagName(spanTextAny)) name = spanTextAny;
+
+    // 6) 全文拆分兜底
+    if (!name) {
+      const sp = splitRawTagText(raw);
+      if (sp && isValidTagName(sp.name)) {
+        name = sp.name;
+        if (!cnt) cnt = sp.count;
+      }
+    }
+
+    if (!name || !isValidTagName(name)) return null;
+    name = name.trim();
+
+    // 若没有 <small>，从全文去掉标签名后的剩余文本提取人数（如 179剧场版 -> 179）
+    if (!cnt) {
+      const lowRaw = raw.toLowerCase();
+      const idx = lowRaw.indexOf(name.toLowerCase());
+      if (idx >= 0) {
+        const rest = (raw.slice(0, idx) + ' ' + raw.slice(idx + name.length)).trim();
+        const dm = rest.match(/(\d{1,6})/);
+        if (dm) cnt = parseInt(dm[1], 10) || 0;
+      }
+    }
+    return { name: name, count: cnt || 1 };
   }
 
-  // 汇总当前页面标签云/筛选标签链接的热度
+  // 汇总当前页面公共标签/侧栏链接的热度（排除本面板自身与「更多」按钮）
   function collectPageTagMap() {
     const map = new Map();
-    const sel = 'a[href*="/tag/"], a[href*="?tag="], a[href*="&tag="], #userTagList a, .tagList a, .tag_list a, .tag-cloud a, .sideTags a';
+    const sel = 'a[href*="/tag/"], a[href*="?tag="], a[href*="&tag="], #userTagList a, .subject_tag_section a, .SimpleSidePanel .tagList a';
     document.querySelectorAll(sel).forEach((a) => {
+      if (a.closest && a.closest('#' + NS + '-panel-root')) return;
       const p = parseTagLink(a);
-      if (!p || !isValidTagName(p.name) || isQuarterTag(p.name)) return;
+      if (!p || !isValidTagName(p.name)) return;
       const low = p.name.toLowerCase();
       const prev = map.get(low);
       if (prev) prev.count += p.count;
@@ -2447,7 +2506,7 @@
     return map;
   }
 
-  // 清洗旧的缓存标签文本（仅当拆出的干净名字确实出现在页面标签集合里才替换，绝不误伤用户自定义标签）
+  // 清洗旧的缓存标签文本：还原「数字前缀粘连」脏标签、剔除纯人数数字残留，绝不误删正常自定义标签
   function sanitizeSavedTagsText(text) {
     try {
       const curTags = parseTagInput(text || '');
@@ -2456,10 +2515,11 @@
       const out = [];
       const seen = new Set();
       for (const tok of curTags) {
+        if (/^\d+$/.test(tok)) continue;
         let t = tok;
         if (!knownMap.has(tok.toLowerCase()) && !isQuarterTag(tok)) {
           const sp = splitRawTagText(tok);
-          if (sp && isValidTagName(sp.name) && sp.name.toLowerCase() !== tok.toLowerCase()) {
+          if (sp && sp.count > 1 && isRecommendableTag(sp.name) && sp.name.toLowerCase() !== tok.toLowerCase()) {
             if (knownMap.has(sp.name.toLowerCase()) || isQuarterTag(sp.name)) t = sp.name;
           }
         }
@@ -2492,51 +2552,68 @@
     return chip;
   }
 
-  // ==================== 热门标签（收集本页显示的各条目详情页「大家标注为」标签） ====================
-  const hotTagState = { token: 0, cacheKey: '', tags: [], running: false };
-  const lastCommonTagSet = { set: new Set() };
+  // ==================== 常用标签（对应网站条目公共常用标签：原「热门标签」重新定义为常用标签） ====================
+  const COMMON_TAGS_MAX = 40;
+  const TAGS_DISPLAY_ROWS = 4;
+  const commonTagState = { token: 0, cacheKey: '', tags: [], running: false };
 
-  function renderHotChips(list) {
-    const box = document.getElementById(NS + '-hot-chips');
-    if (!box) return;
-    box.innerHTML = '';
-    for (const t of (list || [])) box.appendChild(buildTagChip(t));
+  // 按真实渲染位置截断到指定行数（默认 4 行），避免标签长短不一时多出半行或溢出成 8 行
+  function trimChipsToRows(box, maxRows) {
+    if (!box || box.clientWidth <= 0) return; // 隐藏态由 CSS max-height 兜底，打开面板可见时精确截断 DOM
+    const chips = Array.from(box.children).filter((el) => el.classList && el.classList.contains(NS + '-chip'));
+    if (chips.length <= 1) return;
+    let rowCount = 1;
+    let rowTop = chips[0].offsetTop;
+    for (let i = 1; i < chips.length; i++) {
+      const top = chips[i].offsetTop;
+      if (top > rowTop + 6) {
+        rowCount++;
+        if (rowCount > maxRows) {
+          for (let j = i; j < chips.length; j++) chips[j].remove();
+          return;
+        }
+        rowTop = top;
+      }
+    }
   }
 
-  // 从详情页 HTML 解析「大家将 XX 标注为」区域的标签与使用人数
-  function parseSubjectHotTagsFromHtml(html) {
+  function renderCommonChips(list) {
+    const box = document.getElementById(NS + '-chips');
+    if (!box) return;
+    box.innerHTML = '';
+    for (const t of (list || [])) {
+      if (isRecommendableTag(t)) box.appendChild(buildTagChip(t));
+    }
+    trimChipsToRows(box, TAGS_DISPLAY_ROWS);
+  }
+
+  // 从详情页 HTML 解析网站原生「大家将 XX 标注为」标签区（.subject_tag_section），排除「更多 +」按钮
+  function parseSubjectCommonTagsFromHtml(html) {
     const Parser = window.DOMParser || DOMParser;
     const doc = new Parser().parseFromString(html, 'text/html');
-    let links = [];
-
-    // 定位「大家将 … 标注为」标题所在的标签容器
-    const allEls = Array.from(doc.querySelectorAll('div, span, h3, h4, section'));
-    const hdr = allEls.find((el) => {
-      const txt = (el.textContent || '').trim();
-      return txt.indexOf('标注为') !== -1 && txt.length < 60;
-    });
-    if (hdr) {
-      let p = hdr;
-      for (let up = 0; up < 4 && p; up++) {
-        const as = p.querySelectorAll ? Array.from(p.querySelectorAll('a[href*="/tag/"]')) : [];
-        if (as.length >= 2) { links = as; break; }
-        p = p.parentElement;
-      }
-      if (!links.length) {
-        const scope = hdr.parentElement || hdr;
-        links = Array.from(scope.querySelectorAll('a[href*="/tag/"]'));
+    let scope = doc.querySelector('.subject_tag_section');
+    if (!scope) {
+      const hdr = Array.from(doc.querySelectorAll('h2, h3, h4, div, span')).find((el) => {
+        const txt = (el.textContent || '').trim();
+        return txt.indexOf('标注为') !== -1 && txt.length < 60;
+      });
+      if (hdr) {
+        let p = hdr;
+        for (let up = 0; up < 4 && p; up++) {
+          if (p.querySelectorAll && p.querySelectorAll('a[href*="/tag/"]').length >= 1) { scope = p; break; }
+          p = p.parentElement;
+        }
+        if (!scope) scope = hdr.parentElement || hdr;
       }
     }
-    if (!links.length) {
-      links = Array.from(doc.querySelectorAll('.tag_list a[href*="/tag/"], .tags a[href*="/tag/"], a[href*="/tag/"]'));
-    }
-
+    if (!scope) scope = doc;
+    const links = Array.from(scope.querySelectorAll('a.l, a[href*="/tag/"]'));
     const out = [];
     const seen = new Set();
-    for (const a of links.slice(0, 30)) {
+    for (const a of links) {
+      if (a.id === 'show_user_tags') continue;
       const p = parseTagLink(a);
-      if (!p || !isValidTagName(p.name)) continue;
-      if (isQuarterTag(p.name)) continue;
+      if (!p || !isRecommendableTag(p.name)) continue;
       const low = p.name.toLowerCase();
       if (seen.has(low)) continue;
       seen.add(low);
@@ -2545,50 +2622,85 @@
     return out;
   }
 
-  async function fetchSubjectHotTags(id) {
-    const url = '/subject/' + encodeURIComponent(id);
-    for (let attempt = 1; attempt <= 3; attempt++) {
+  // 获取单个条目的公共常用标签：优先官方 v0 API（name/count 天然分离），失败回退详情页 HTML 解析
+  async function fetchSubjectCommonTags(id) {
+    if (typeof window.fetch !== 'function') return [];
+    for (let attempt = 1; attempt <= 2; attempt++) {
       const ctrl = new AbortController();
-      const timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 12000);
+      const timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 10000);
       try {
-        const resp = await window.fetch(url, {
+        const resp = await window.fetch('https://api.bgm.tv/v0/subjects/' + encodeURIComponent(id), {
           method: 'GET',
-          credentials: 'same-origin',
+          credentials: 'omit',
           signal: ctrl.signal,
-          headers: { 'Accept': 'text/html,application/xhtml+xml' }
+          headers: { 'Accept': 'application/json' }
         });
         clearTimeout(timer);
         if (resp.status === 429 || resp.status >= 500) {
-          await sleep(resp.status === 429 ? 4000 * attempt : 1500 * attempt);
+          await sleep(1000 * attempt);
           continue;
         }
-        if (!resp.ok) return [];
-        const html = await resp.text();
-        return parseSubjectHotTagsFromHtml(html);
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data && Array.isArray(data.tags)) {
+            const out = [];
+            for (const t of data.tags) {
+              const name = t && typeof t.name === 'string' ? t.name.trim() : '';
+              if (!isRecommendableTag(name)) continue;
+              const count = t && typeof t.count === 'number' && t.count > 0 ? t.count : 1;
+              out.push({ name: name, count: count });
+            }
+            return out;
+          }
+        }
+        break;
       } catch (_) {
         clearTimeout(timer);
-        await sleep(1200 * attempt);
+        if (attempt < 2) await sleep(500);
       }
     }
-    return [];
+
+    const ctrl2 = new AbortController();
+    const timer2 = setTimeout(() => { try { ctrl2.abort(); } catch (_) {} }, 10000);
+    try {
+      const resp = await window.fetch('/subject/' + encodeURIComponent(id), {
+        method: 'GET',
+        credentials: 'same-origin',
+        signal: ctrl2.signal,
+        headers: { 'Accept': 'text/html,application/xhtml+xml' }
+      });
+      clearTimeout(timer2);
+      if (!resp.ok) return [];
+      const html = await resp.text();
+      return parseSubjectCommonTagsFromHtml(html);
+    } catch (_) {
+      clearTimeout(timer2);
+      return [];
+    }
   }
 
-  // 汇总当前热门统计并刷新第二行显示（排除已在「常用标签」里出现的标签）
-  function computeHotTagsFromAgg(aggMap) {
-    const arr = Array.from(aggMap.values()).filter((x) => !lastCommonTagSet.set.has(x.name.toLowerCase()));
+  function computeCommonTagsFromAgg(aggMap) {
+    const arr = Array.from(aggMap.values());
     arr.sort((a, b) => (b.totalUsers - a.totalUsers) || (b.itemCount - a.itemCount));
-    return arr.slice(0, 30).map((x) => x.name);
+    return arr.slice(0, COMMON_TAGS_MAX).map((x) => x.name);
   }
 
-  // 自动/手动收集当前本页显示的条目（如一页 24 个目录条目）的热门标签
-  function ensureHotTagsCollect(force) {
-    const hotBox = document.getElementById(NS + '-hot-chips');
-    if (!hotBox) return;
-    if (typeof window.fetch !== 'function') return;
+  function collectDomCommonTags() {
+    const map = new Map();
+    const links = document.querySelectorAll('.subject_tag_section a.l, .subject_tag_section a[href*="/tag/"], a[href*="/tag/"], a[href*="?tag="]');
+    links.forEach((a) => {
+      if (a.closest && (a.closest('#' + NS + '-panel-root') || a.id === 'show_user_tags')) return;
+      const p = parseTagLink(a);
+      if (!p || !isRecommendableTag(p.name)) return;
+      const low = p.name.toLowerCase();
+      const prev = map.get(low);
+      if (prev) prev.count += p.count;
+      else map.set(low, { name: p.name, count: p.count });
+    });
+    return Array.from(map.values()).sort((a, b) => b.count - a.count).slice(0, COMMON_TAGS_MAX).map((x) => x.name);
+  }
 
-    // 先立即展示已有结果，避免空白闪烁
-    if (hotTagState.tags && hotTagState.tags.length) renderHotChips(hotTagState.tags);
-
+  function getPageSubjectIds() {
     let ids = collectPageItems().map((it) => String(it.id));
     ids = Array.from(new Set(ids)).filter(Boolean).slice(0, 24);
     if (!ids.length) {
@@ -2599,114 +2711,297 @@
       });
       ids = domIds.slice(0, 24);
     }
+    return ids;
+  }
+
+  // 第一行「常用标签」：对应网站条目的公共标签（大家标注为），按使用人数排序，不显示人数数字
+  function ensureCommonTagsCollect(force) {
+    const box = document.getElementById(NS + '-chips');
+    if (!box) return;
+
+    const domTags = collectDomCommonTags();
+    if (!force && commonTagState.tags.length) {
+      renderCommonChips(commonTagState.tags);
+    } else if (domTags.length) {
+      renderCommonChips(domTags.slice(0, COMMON_TAGS_MAX));
+    }
+
+    if (typeof window.fetch !== 'function') return;
+    const ids = getPageSubjectIds();
     if (!ids.length) return;
 
     const key = ids.join(',');
-    if (!force && hotTagState.cacheKey === key && hotTagState.tags.length > 0) {
-      renderHotChips(hotTagState.tags);
+    if (!force && commonTagState.cacheKey === key && commonTagState.tags.length > 0) {
+      renderCommonChips(commonTagState.tags);
       return;
     }
-    if (hotTagState.running && hotTagState.cacheKey === key && !force) return;
+    if (commonTagState.running && commonTagState.cacheKey === key && !force) return;
 
-    const myToken = ++hotTagState.token;
-    hotTagState.running = true;
-    hotTagState.cacheKey = key;
-    hotTagState.tags = [];
-    renderHotChips([]);
+    const myToken = ++commonTagState.token;
+    commonTagState.running = true;
+    commonTagState.cacheKey = key;
 
-    const progressEl = () => document.getElementById(NS + '-hot-progress');
+    const progressEl = () => document.getElementById(NS + '-common-progress');
     const aggMap = new Map();
 
     (async () => {
       for (let i = 0; i < ids.length; i++) {
-        if (myToken !== hotTagState.token) return;
-        // 批量写收藏运行时先让路，避免并发抢请求触发 429
-        while (runner.running && myToken === hotTagState.token) {
+        if (myToken !== commonTagState.token) return;
+        // 批量写收藏运行时先让路，避免并发抢请求触发限流
+        while (runner.running && myToken === commonTagState.token) {
           await sleep(1000);
         }
-        if (myToken !== hotTagState.token) return;
+        if (myToken !== commonTagState.token) return;
 
         const pEl = progressEl();
-        if (pEl) pEl.textContent = i + '/' + ids.length;
+        if (pEl) pEl.textContent = '常用标签收集 ' + (i + 1) + '/' + ids.length;
 
-        const tags = await fetchSubjectHotTags(ids[i]);
-        if (myToken !== hotTagState.token) return;
+        const tags = await fetchSubjectCommonTags(ids[i]);
+        if (myToken !== commonTagState.token) return;
 
         for (const t of tags) {
+          if (!isRecommendableTag(t.name)) continue;
           const low = t.name.toLowerCase();
           const prev = aggMap.get(low);
           if (prev) { prev.totalUsers += t.count; prev.itemCount += 1; }
           else aggMap.set(low, { name: t.name, totalUsers: t.count, itemCount: 1 });
         }
-        hotTagState.tags = computeHotTagsFromAgg(aggMap);
-        renderHotChips(hotTagState.tags);
+        commonTagState.tags = computeCommonTagsFromAgg(aggMap);
+        renderCommonChips(commonTagState.tags);
 
-        if (i < ids.length - 1) await sleep(220);
+        if (i < ids.length - 1) await sleep(200);
       }
 
-      if (myToken !== hotTagState.token) return;
-      hotTagState.running = false;
+      if (myToken !== commonTagState.token) return;
+      commonTagState.running = false;
       const pEl = progressEl();
       if (pEl) pEl.textContent = '';
     })().catch(() => {
-      if (myToken === hotTagState.token) hotTagState.running = false;
+      if (myToken === commonTagState.token) {
+        commonTagState.running = false;
+        const pEl = progressEl();
+        if (pEl) pEl.textContent = '';
+      }
     });
   }
 
-  // 常用标签（第一行）：形式标签 -> 动画公司 -> 两个新番季度 -> 页面其它热门，最多 20 个；后接「热门标签」行
-  function renderChips() {
-    const box = document.getElementById(NS + '-chips');
+  // ==================== 我的标签（网站对该用户定义/记录的个人标签，与网站收藏框「我的标签」对应） ====================
+  const MY_TAGS_MAX = 48;
+  const MY_TAGS_CACHE_KEY = 'bgmBatchOrganizer.myTags.v1';
+  const myTagState = { token: 0, tags: [], running: false };
+
+  function renderMyChips(list) {
+    const box = document.getElementById(NS + '-my-chips');
+    if (!box) return;
+    box.innerHTML = '';
+    for (const t of (list || [])) {
+      if (isRecommendableTag(t)) box.appendChild(buildTagChip(t));
+    }
+    trimChipsToRows(box, TAGS_DISPLAY_ROWS);
+  }
+
+  function mergeUniqueTagNames(listOfLists, maxCount) {
+    const out = [];
+    const seen = new Set();
+    for (const arr of listOfLists) {
+      for (const raw of (arr || [])) {
+        const t = String(raw || '').trim();
+        if (!isRecommendableTag(t)) continue;
+        const low = t.toLowerCase();
+        if (seen.has(low)) continue;
+        seen.add(low);
+        out.push(t);
+        if (out.length >= maxCount) return out;
+      }
+    }
+    return out;
+  }
+
+  // 读取当前页侧栏原生 #userTagList（网站展示的用户个人标签列表）
+  function collectSidebarMyTags() {
+    const out = [];
+    document.querySelectorAll('#userTagList a.l, #userTagList a').forEach((a) => {
+      if (a.closest && a.closest('#' + NS + '-panel-root')) return;
+      const p = parseTagLink(a);
+      if (p && isRecommendableTag(p.name)) out.push(p.name);
+    });
+    return mergeUniqueTagNames([out], MY_TAGS_MAX);
+  }
+
+  function readCachedMyTags(username) {
+    try {
+      const raw = window.localStorage ? localStorage.getItem(MY_TAGS_CACHE_KEY) : null;
+      if (!raw) return [];
+      const obj = JSON.parse(raw);
+      if (!obj || !Array.isArray(obj.tags)) return [];
+      if (username && obj.username && obj.username !== username) return [];
+      return obj.tags.filter(isRecommendableTag);
+    } catch (_) { return []; }
+  }
+
+  function writeCachedMyTags(username, tags) {
+    try {
+      if (!window.localStorage) return;
+      localStorage.setItem(MY_TAGS_CACHE_KEY, JSON.stringify({
+        username: username || '', tags: tags, updatedAt: Date.now()
+      }));
+    } catch (_) {}
+  }
+
+  // 解析网站原生收藏编辑弹窗（/update/{id}）：按标题文字「我的标签」精确定位对应 .tagList
+  function extractMyTagsFromTagLists(doc) {
+    if (!doc) return [];
+    const lists = Array.from(doc.querySelectorAll('div.tagList, ul.tagList, .tagList'));
+    if (!lists.length) return [];
+    let target = null;
+    for (const list of lists) {
+      const tip = list.querySelector('.tip_j');
+      if (tip && (tip.textContent || '').indexOf('我的标签') !== -1) { target = list; break; }
+    }
+    if (!target) {
+      const tips = Array.from(doc.querySelectorAll('.tip_j.ll, .tip_j'));
+      for (let i = 0; i < tips.length && i < lists.length; i++) {
+        if ((tips[i].textContent || '').indexOf('我的标签') !== -1) { target = lists[i]; break; }
+      }
+    }
+    if (!target) return [];
+
+    const anchors = Array.from(target.querySelectorAll('a[data-add-tag]'));
+    const useList = anchors.length ? anchors : Array.from(target.querySelectorAll('a'));
+    const names = [];
+    for (const a of useList) {
+      const dt = (a.getAttribute('data-add-tag') || '').trim();
+      if (dt && isRecommendableTag(dt)) { names.push(dt); continue; }
+      const p = parseTagLink(a);
+      if (p && isRecommendableTag(p.name)) names.push(p.name);
+    }
+    return mergeUniqueTagNames([names], MY_TAGS_MAX);
+  }
+
+  // 网站本身给用户使用的标签操作界面：同源请求收藏编辑弹窗 /update/{id}
+  async function fetchMyTagsFromUpdateDialog(firstId) {
+    if (!firstId || typeof window.fetch !== 'function') return [];
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 10000);
+    try {
+      const resp = await window.fetch('/update/' + encodeURIComponent(firstId) + '?TB_iframe=true&bgm_bo_tags=1', {
+        method: 'GET',
+        credentials: 'same-origin',
+        signal: ctrl.signal,
+        headers: { 'Accept': 'text/html' }
+      });
+      clearTimeout(timer);
+      if (!resp.ok) return [];
+      const html = await resp.text();
+      if (!html || html.indexOf('tagList') === -1) return [];
+      const Parser = window.DOMParser || DOMParser;
+      const doc = new Parser().parseFromString(html, 'text/html');
+      return extractMyTagsFromTagLists(doc);
+    } catch (_) {
+      clearTimeout(timer);
+      return [];
+    }
+  }
+
+  // 官方收藏接口：读取该用户收藏条目里的个人 tags 数组并按使用频次降序汇总
+  async function fetchMyTagsFromApi(username) {
+    if (!username || typeof window.fetch !== 'function') return [];
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 10000);
+    try {
+      const resp = await window.fetch('https://api.bgm.tv/v0/users/' + encodeURIComponent(username) + '/collections?limit=100', {
+        method: 'GET',
+        credentials: 'omit',
+        signal: ctrl.signal,
+        headers: { 'Accept': 'application/json' }
+      });
+      clearTimeout(timer);
+      if (!resp.ok) return [];
+      const data = await resp.json();
+      if (!data || !Array.isArray(data.data)) return [];
+      const freq = new Map();
+      for (const item of data.data) {
+        const tags = item && Array.isArray(item.tags) ? item.tags : [];
+        const itemSeen = new Set();
+        for (const t of tags) {
+          const s = String(t || '').trim();
+          if (!isRecommendableTag(s)) continue;
+          const low = s.toLowerCase();
+          if (itemSeen.has(low)) continue;
+          itemSeen.add(low);
+          const rec = freq.get(low);
+          if (rec) rec.count += 1;
+          else freq.set(low, { name: s, count: 1 });
+        }
+      }
+      return Array.from(freq.values()).sort((a, b) => b.count - a.count).map((x) => x.name);
+    } catch (_) {
+      clearTimeout(timer);
+      return [];
+    }
+  }
+
+  function getEffectiveUsername() {
+    let username = getCurrentUsername();
+    if (!username) {
+      const m = String(window.location && window.location.pathname || '').match(/\/list\/([^/?#]+)\//);
+      if (m) { try { username = decodeURIComponent(m[1]); } catch (_) { username = m[1]; } }
+    }
+    return username;
+  }
+
+  // 第二行「我的标签」：优先网站原生弹窗「我的标签」顺序，再按官方接口个人标签频次与侧栏个人标签补充
+  function ensureMyTagsCollect(force) {
+    const box = document.getElementById(NS + '-my-chips');
     if (!box) return;
 
-    const MAX_CHIPS = 20;
-    const map = collectPageTagMap();
-    const all = Array.from(map.values()).sort((a, b) => b.count - a.count);
-    const used = new Set();
-    const result = [];
-    const pushTag = (name) => {
-      const low = String(name).toLowerCase();
-      if (used.has(low) || result.length >= MAX_CHIPS) return;
-      used.add(low);
-      result.push(name);
-    };
-
-    for (const prefLow of ['剧场版', 'ova', 'tv', 'tv动画']) {
-      const hit = all.find((x) => x.name.toLowerCase() === prefLow);
-      if (hit) pushTag(hit.name);
+    const username = getEffectiveUsername();
+    const sidebarTags = collectSidebarMyTags();
+    const cachedTags = readCachedMyTags(username);
+    if (!force && myTagState.tags.length) {
+      renderMyChips(myTagState.tags);
+    } else {
+      const initial = mergeUniqueTagNames([cachedTags, sidebarTags], MY_TAGS_MAX);
+      if (initial.length) renderMyChips(initial);
     }
 
-    let studioCount = 0;
-    for (const item of all) {
-      if (studioCount >= 8 || result.length >= MAX_CHIPS) break;
-      if (!used.has(item.name.toLowerCase()) && isStudioTag(item.name)) {
-        pushTag(item.name);
-        studioCount++;
+    if (typeof window.fetch !== 'function') return;
+    if (myTagState.running && !force) return;
+
+    const ids = getPageSubjectIds();
+    const firstId = ids.length ? ids[0] : '';
+    const progressEl = () => document.getElementById(NS + '-my-progress');
+
+    const myToken = ++myTagState.token;
+    myTagState.running = true;
+
+    Promise.all([
+      fetchMyTagsFromUpdateDialog(firstId),
+      fetchMyTagsFromApi(username)
+    ]).then((results) => {
+      if (myToken !== myTagState.token) return;
+      myTagState.running = false;
+      const dialogTags = results[0] || [];
+      const apiTags = results[1] || [];
+      const merged = mergeUniqueTagNames([dialogTags, apiTags, sidebarTags, myTagState.tags], MY_TAGS_MAX);
+      const pEl = progressEl();
+      if (merged.length) {
+        myTagState.tags = merged;
+        renderMyChips(merged);
+        writeCachedMyTags(username, merged);
+        if (pEl) pEl.textContent = '';
+      } else if (pEl) {
+        pEl.textContent = '暂未获取到我的标签（登录 Bangumi 后自动同步）';
       }
-    }
+    }).catch(() => {
+      if (myToken === myTagState.token) myTagState.running = false;
+    });
+  }
 
-    for (const q of getSeasonTagLabels()) pushTag(q);
-
-    for (const item of all) {
-      if (result.length >= MAX_CHIPS) break;
-      if (isQuarterTag(item.name)) continue;
-      pushTag(item.name);
-    }
-
-    if (result.length < 5) {
-      for (const fallback of ['剧场版', 'OVA', 'TV', '补番计划']) {
-        if (result.length >= 5) break;
-        pushTag(fallback);
-      }
-    }
-
-    lastCommonTagSet.set = new Set(result.map((x) => x.toLowerCase()));
-
-    box.innerHTML = '';
-    for (const t of result) box.appendChild(buildTagChip(t));
-
-    // 常用标签渲染后立即启动/刷新本页条目热门标签收集
-    if (hotTagState.tags.length) renderHotChips(hotTagState.tags);
-    ensureHotTagsCollect(false);
+  // 面板打开时同时刷新「常用标签」与「我的标签」两行
+  function renderChips() {
+    ensureCommonTagsCollect(false);
+    ensureMyTagsCollect(false);
   }
 
   function renderSelectedList() {
@@ -2816,7 +3111,7 @@
     if (runner.running) {
       mini.textContent = `⏳ 批量整理中：${runner.done}/${runner.total}（成功 ${runner.success}）点击展开`;
     } else {
-      mini.textContent = `⚡ 批量整理面板（已选 ${selectedMap.size}）点击展开`;
+      mini.textContent = `批量整理面板（已选 ${selectedMap.size}）点击展开`;
     }
   }
 
