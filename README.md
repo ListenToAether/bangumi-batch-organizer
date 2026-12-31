@@ -38,7 +38,7 @@
 2. 点击「添加新版本」，版本号填 `1.0.0`：
    - **JavaScript 栏**：粘贴本仓库 [bangumi-batch-organizer.gadget.js](https://github.com/ListenToAether/bangumi-batch-organizer/blob/main/bangumi-batch-organizer.gadget.js) 的全部内容；
    - **CSS 栏**：留空（脚本自动注入样式并适配暗色模式）；
-   - 编辑摘要可填「首个版本」，点保存。
+   - 编辑摘要可填「v1.2.0 界面精简与常用标签智能筛选」，点保存。
 3. 前往 **`https://bgm.tv/settings/gadgets`**（个人设置 → 超合金组件），勾选启用刚创建的组件并保存。
 4. 按 **F5 刷新**目录页即可看到按钮。自用组件保存后即可自行启用，**无需点击「提交审核」**（提交审核仅用于公开发布给全站其他用户安装）。
 
